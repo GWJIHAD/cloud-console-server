@@ -8,8 +8,8 @@ Module._load = function (request, parent, isMain) {
   const result = origLoad.apply(this, arguments);
   if (request === './ads' && parent && /server\.js$/.test(parent.filename || '')) {
     return function mountAdsWithUnban(app, opts) {
-      result(app, opts);
       require('./unban')(app, opts);
+      result(app, opts);
     };
   }
   return result;
