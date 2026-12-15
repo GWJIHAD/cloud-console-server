@@ -5,7 +5,7 @@
   "description": "Back-end for the Cloud Console site and the k24 rewards app: console routes, app API, postbacks and admin routes.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node start.js"
   },
   "engines": {
     "node": ">=20.0.0"
