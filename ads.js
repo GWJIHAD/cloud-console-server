@@ -1,38 +1,50 @@
 // ads.js — k24 rewards app back-end for cloud-console-server.
 //
-// Mounted by server.js BEFORE the console route guard. Existing routes
+// Mounted by server.js BEFORE the console route guard. Existing console routes
 // (/health, /exec, /ls, /cat, /rm) are not changed by this file.
 //
-// App routes (Firebase ID token in "Authorization: Bearer <token>"):
-//   POST /api/device/bind          bind one Google account to one phone, forever
-//   POST /api/session/heartbeat    server clock: 2h earn, 2h break
-//   GET  /api/offers               rotated network offers (never in a WebView)
-//   POST /api/cashout              request a manual bKash payout (min 50 taka)
+// User app routes (Firebase ID token in "Authorization: Bearer <token>"):
+//   POST /api/integrity/nonce     one-time nonce for a Play Integrity request
+//   POST /api/device/bind         bind one Google account to one phone, forever
+//   POST /api/session/heartbeat   server clock: 2h earn, 2h break
+//   GET  /api/offers              rotated network offers (never in a WebView)
+//   POST /api/cashout             request a manual bKash payout (min 50 taka)
 //
-// Network route:
-//   GET|POST /postback/:network    server-to-server credit (secret + idempotent)
+// Network postback route:
+//   GET|POST /postback/:networkId per-network secret, idempotent by txn id
 //
-// Owner routes (X-Console-Secret, the same secret as CONSOLE_SECRET):
-//   GET  /admin/ads/settings
-//   POST /admin/ads/settings
+// Owner routes:
+//   GET  /admin/ads/me            confirms owner admin access
+//   GET  /admin/ads/settings      settings + network list + postback URLs
+//   POST /admin/ads/settings      save bKash number
+//   POST /admin/ads/networks      add network
+//   POST /admin/ads/networks/:id  edit network or enable/disable it
+//   POST /admin/ads/networks/:id/delete
+//   POST /admin/ads/claim-owner   set custom claim admin=true (console secret only)
 //   GET  /admin/ads/users
 //   POST /admin/ads/users/:uid/reset-device
 //   GET  /admin/ads/payouts
 //   POST /admin/ads/payouts/:id/status
 //
+// Admin auth: the web admin page sends X-Console-Secret. The admin Android app
+// sends only a Firebase ID token. Token access needs BOTH uid == OWNER_UID and
+// the custom claim admin === true. Nothing is decided on the phone.
+//
 // Environment:
-//   FIREBASE_SERVICE_ACCOUNT  service-account JSON as one line (required for /api and /admin/ads)
-//   POSTBACK_SECRET           secret used in the network postback URL (or set it in the admin page)
-//   OGADS_API_KEY             OGAds Offer API v2 key (or set it in the admin page)
-//   OGADS_API_URL             default https://appcomplete.org/api/v2
-//   OGADS_CTYPE               optional bitwise filter, default "1|2" (CPI | CPA)
-//   OFFER_NETWORKS            comma list, default "ogads"
-//   OFFERS_JSON               optional JSON array fallback for offers
-//   USD_BDT_RATE              default 120
-//   BKASH_NUMBER              optional, shown in the admin page
-//   PUBLIC_BASE_URL           optional, used to build the postback URL
-//   IP_LOOKUP_DISABLED=1      optional, skip the VPN/datacenter lookup (local tests)
-//   IP_API_URL                optional, default http://ip-api.com/json/
+//   FIREBASE_SERVICE_ACCOUNT       service-account JSON as one line
+//   OWNER_UID                      default qUZTS31AyqbpGRpiTeAKV7wVLVo1
+//   POSTBACK_SECRET                env override for the OGAds network secret
+//   OGADS_API_KEY                  env override for the OGAds network key
+//   OGADS_API_URL                  default https://appcomplete.org/api/v2
+//   OGADS_CTYPE                    optional bitwise filter, default "1|2"
+//   OFFERS_JSON                    optional JSON array fallback for offers
+//   USD_BDT_RATE                   default 120
+//   BKASH_NUMBER                   env override for the bKash number
+//   PUBLIC_BASE_URL                used to build postback URLs
+//   PLAY_INTEGRITY_REQUIRED        "1" (default) or "0" (skip check for local tests)
+//   PLAY_INTEGRITY_ALLOW_SIDELOAD  "1" accepts UNRECOGNIZED_VERSION/UNEVALUATED app verdicts
+//   IP_LOOKUP_DISABLED=1           optional, skip the VPN/datacenter lookup
+//   IP_API_URL                     optional, default http://ip-api.com/json/
 //
 // Money rule: 100 points = 1 taka (1 point = 1 poisha). A conversion pays
 // payout (USD) x USD_BDT_RATE taka. Half goes to the user as points, half is
@@ -46,18 +58,24 @@ const admin = require('firebase-admin');
 
 const SESSION_MS = 2 * 60 * 60 * 1000; // 2 hours earning
 const BREAK_MS = 2 * 60 * 60 * 1000; // 2 hours break, then auto-lift
-const VPN_BLOCK_MS = 24 * 60 * 60 * 1000; // 24 hours
-const IP_HOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
+const VPN_BLOCK_MS = 24 * 60 * 60 * 1000;
+const IP_HOLD_MS = 24 * 60 * 60 * 1000;
+const NONCE_MS = 5 * 60 * 1000;
 const MAX_ACCOUNTS_PER_IP = 2;
 const MIN_CASHOUT_TAKA = 50;
 const POINTS_PER_TAKA = 100;
+const MIN_SECRET_LEN = 16;
+const MAX_NETWORKS = 15;
+const OWNER_UID = String(process.env.OWNER_UID || '').trim() || 'qUZTS31AyqbpGRpiTeAKV7wVLVo1';
+const APP_PACKAGE = String(process.env.APP_PACKAGE_NAME || '').trim() || 'com.k24.rewards';
+const CLOUD_PROJECT_NUMBER = Number(process.env.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER) || 417249442161;
 const MSG_DEVICE_LOCKED = 'এই ফোনে অন্য একাউন্ট চলবে না';
 const MSG_CLONE = 'ক্লোন বা ডুয়াল অ্যাপে এই অ্যাপ চলবে না।';
 const MSG_VPN = 'VPN বা ডাটা সেন্টারের নেটওয়ার্ক থেকে অ্যাক্সেস ২৪ ঘণ্টার জন্য বন্ধ আছে।';
 const MSG_IP_HOLD = 'এই ইন্টারনেট থেকে অনেকগুলো একাউন্ট খোলা হয়েছে। ২৪ ঘণ্টা পরে আবার চেষ্টা করুন।';
 const MSG_NOT_CONFIGURED =
   'সার্ভার এখনো সেটআপ হয়নি। (Server not configured: FIREBASE_SERVICE_ACCOUNT is missing.)';
-const DEFAULT_NETWORKS = ['ogads'];
+const MSG_BLOCKED_EARN = 'এই ডিভাইসে আয় বন্ধ আছে। ডিভাইসের নিরাপত্তা যাচাই ব্যর্থ হয়েছে।';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 class AppError extends Error {
@@ -74,6 +92,11 @@ class AppError extends Error {
 
 function sha256(text) {
   return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function base64UrlSha256(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function safeEqual(a, b) {
@@ -109,17 +132,6 @@ function iso(ms) {
   return ms ? new Date(ms).toISOString() : null;
 }
 
-function parseNetworks(value) {
-  let list = [];
-  if (Array.isArray(value)) list = value;
-  else if (typeof value === 'string') list = value.split(',');
-  return list
-    .map((item) => cleanStr(item, 40).toLowerCase())
-    .filter((item) => /^[a-z0-9_-]{2,30}$/.test(item))
-    .filter((item, index, all) => all.indexOf(item) === index)
-    .slice(0, 10);
-}
-
 function parseJsonArrayEnv(name) {
   const raw = process.env[name];
   if (!raw) return null;
@@ -150,6 +162,52 @@ function isPrivateIp(ip) {
   }
   return false;
 }
+
+/* ------------------------------- rate limiting ----------------------------- */
+
+const rateBuckets = new Map();
+
+function takeRateToken(key, windowMs, max, now) {
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) {
+      if (v.resetAt <= now) rateBuckets.delete(k);
+    }
+    if (rateBuckets.size > 5000) rateBuckets.clear();
+  }
+  let bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    bucket = { count: 0, resetAt: now + windowMs };
+    rateBuckets.set(key, bucket);
+  }
+  bucket.count += 1;
+  return {
+    allowed: bucket.count <= max,
+    remaining: Math.max(0, max - bucket.count),
+    retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))
+  };
+}
+
+function rateLimit(options) {
+  return function rateLimitMiddleware(req, res, next) {
+    const now = Date.now();
+    const key = options.scope + '|' + (options.keyFn ? options.keyFn(req) : clientIp(req));
+    const result = takeRateToken(key, options.windowMs, options.max, now);
+    res.setHeader('X-RateLimit-Limit', String(options.max));
+    res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      return res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'অনেক বেশি অনুরোধ এসেছে। একটু পরে আবার চেষ্টা করুন।',
+        retryAfterSeconds: result.retryAfterSeconds
+      });
+    }
+    next();
+  };
+}
+
+/* ------------------------------- IP reputation ----------------------------- */
 
 const ipLookupCache = new Map();
 const IP_CACHE_MS = 6 * 60 * 60 * 1000;
@@ -183,8 +241,7 @@ async function lookupIp(ip) {
       clearTimeout(timer);
     }
   } catch (e) {
-    // If the lookup service is down, do not block real users. The lookup runs
-    // again after the short failure cache below expires.
+    // Lookup service down: do not block real users. Retry after a short cache.
     result = { blocked: false, checked: false };
   }
 
@@ -278,8 +335,16 @@ function sessionOut(session, now) {
   };
 }
 
+function earningBlockMessage(reason) {
+  if (reason === 'root_detected') return 'ফোন রুট করা আছে বলে এই ডিভাইসে আয় বন্ধ আছে।';
+  if (reason === 'emulator_detected') return 'এমুলেটরে অ্যাপ চলছে বলে এই ডিভাইসে আয় বন্ধ আছে।';
+  if (reason === 'device_integrity_failed') return 'ডিভাইসের নিরাপত্তা যাচাই ব্যর্থ হয়েছে বলে আয় বন্ধ আছে।';
+  return MSG_BLOCKED_EARN;
+}
+
 function userOut(user, uid) {
   const points = Math.max(0, Number(user && user.points) || 0);
+  const blocked = !!(user && user.earningBlocked === true);
   return {
     uid,
     email: cleanStr(user && user.email, 200),
@@ -288,21 +353,82 @@ function userOut(user, uid) {
     totalPaidTaka: Number(user && user.totalPaidTaka) || 0,
     deviceId: cleanStr(user && user.deviceId, 128),
     holdUntil: iso(toMs(user && user.holdUntil)),
-    bannedUntil: iso(toMs(user && user.bannedUntil))
+    bannedUntil: iso(toMs(user && user.bannedUntil)),
+    earningBlocked: blocked,
+    earningBlockedReason: blocked ? cleanStr(user.earningBlockedReason, 60) || 'device_risk' : '',
+    earningBlockedMessage: blocked ? earningBlockMessage(cleanStr(user.earningBlockedReason, 60)) : ''
   };
 }
 
-/* ------------------------------- app settings ----------------------------- */
+/* ------------------------------ network settings --------------------------- */
 
-function defaultSettings() {
-  return { ogadsApiKey: '', postbackSecret: '', bkashNumber: '', networks: [] };
+function slugifyNetwork(name) {
+  const slug = String(name || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 28);
+  return /^[a-z0-9][a-z0-9_-]{1,29}$/.test(slug) ? slug : '';
+}
+
+function validNetworkId(id) {
+  return /^[a-z0-9][a-z0-9_-]{1,29}$/.test(String(id || ''));
+}
+
+function cleanNetworkName(name) {
+  return cleanStr(String(name || '').replace(/\s+/g, ' '), 40);
+}
+
+// Convert stored networks (old string list or new object list) into objects.
+function normalizeStoredNetworks(raw) {
+  const doc = raw || {};
+  const list = Array.isArray(doc.networks) ? doc.networks : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (typeof item === 'string') {
+      const id = item.toLowerCase().trim();
+      if (!validNetworkId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: id === 'ogads' ? 'OGAds' : id,
+        apiKey: id === 'ogads' ? cleanStr(doc.ogadsApiKey, 500) : '',
+        postbackSecret: id === 'ogads' ? cleanStr(doc.postbackSecret, 500) : '',
+        enabled: true,
+        createdAt: null,
+        updatedAt: null
+      });
+    } else if (item && typeof item === 'object') {
+      const id = cleanStr(item.id, 30).toLowerCase();
+      if (!validNetworkId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        name: cleanNetworkName(item.name || (id === 'ogads' ? 'OGAds' : id)) || id,
+        apiKey: cleanStr(item.apiKey, 500),
+        postbackSecret: cleanStr(item.postbackSecret, 500),
+        enabled: item.enabled !== false,
+        createdAt: item.createdAt || null,
+        updatedAt: item.updatedAt || null
+      });
+    }
+  }
+  return out;
+}
+
+function defaultOgadsNetwork(raw) {
+  return {
+    id: 'ogads',
+    name: 'OGAds',
+    apiKey: cleanStr(raw && raw.ogadsApiKey, 500),
+    postbackSecret: cleanStr(raw && raw.postbackSecret, 500),
+    enabled: true,
+    createdAt: null,
+    updatedAt: null
+  };
 }
 
 async function loadSettings(db) {
   const envKey = cleanStr(process.env.OGADS_API_KEY, 500);
   const envPostback = cleanStr(process.env.POSTBACK_SECRET, 500);
   const envBkash = cleanStr(process.env.BKASH_NUMBER, 40);
-  const envNetworks = parseNetworks(process.env.OFFER_NETWORKS);
 
   let stored = {};
   if (db) {
@@ -314,23 +440,30 @@ async function loadSettings(db) {
     }
   }
 
-  const storedKey = cleanStr(stored.ogadsApiKey, 500);
-  const storedPostback = cleanStr(stored.postbackSecret, 500);
-  const storedBkash = cleanStr(stored.bkashNumber, 40);
-  const storedNetworks = parseNetworks(stored.networks);
-  const networks = envNetworks.length ? envNetworks : storedNetworks.length ? storedNetworks : DEFAULT_NETWORKS;
+  let networks = normalizeStoredNetworks(stored);
+  // First run or legacy document without a usable list: keep OGAds as entry 1.
+  if (!networks.length) networks = [defaultOgadsNetwork(stored)];
 
-  return {
-    ogadsApiKey: envKey || storedKey,
-    postbackSecret: envPostback || storedPostback,
-    bkashNumber: envBkash || storedBkash,
-    networks,
-    sources: {
-      ogadsApiKey: envKey ? 'env' : storedKey ? 'firestore' : 'none',
-      postbackSecret: envPostback ? 'env' : storedPostback ? 'firestore' : 'none',
-      bkashNumber: envBkash ? 'env' : storedBkash ? 'firestore' : 'none',
-      networks: envNetworks.length ? 'env' : storedNetworks.length ? 'firestore' : 'default'
+  for (const net of networks) {
+    net.apiKeySource = net.apiKey ? 'firestore' : 'none';
+    net.postbackSecretSource = net.postbackSecret ? 'firestore' : 'none';
+    if (net.id === 'ogads') {
+      if (envKey) {
+        net.apiKey = envKey;
+        net.apiKeySource = 'env';
+      }
+      if (envPostback) {
+        net.postbackSecret = envPostback;
+        net.postbackSecretSource = 'env';
+      }
     }
+  }
+
+  const storedBkash = cleanStr(stored.bkashNumber, 40);
+  return {
+    bkashNumber: envBkash || storedBkash,
+    bkashSource: envBkash ? 'env' : storedBkash ? 'firestore' : 'none',
+    networks
   };
 }
 
@@ -340,17 +473,38 @@ function publicBase(req) {
   return req.protocol + '://' + req.get('host');
 }
 
-function buildPostbackUrl(req, network, secret) {
+function buildPostbackUrl(req, networkId, secret) {
   const base = publicBase(req);
   const sec = encodeURIComponent(secret || 'POSTBACK_SECRET');
   return (
     base +
     '/postback/' +
-    encodeURIComponent(network || 'ogads') +
+    encodeURIComponent(networkId || 'ogads') +
     '?secret=' +
     sec +
     '&user={aff_sub4}&txn={aff_sub5}&payout={payout}&offer={offer_id}&ip={session_ip}'
   );
+}
+
+function adminState(req, settings) {
+  const networks = settings.networks.map((net) => ({
+    id: net.id,
+    name: net.name,
+    apiKey: net.apiKey,
+    postbackSecret: net.postbackSecret,
+    enabled: net.enabled !== false,
+    apiKeySource: net.apiKeySource,
+    postbackSecretSource: net.postbackSecretSource,
+    postbackUrl: buildPostbackUrl(req, net.id, net.postbackSecret)
+  }));
+  return {
+    settings: {
+      bkashNumber: settings.bkashNumber,
+      networks
+    },
+    sources: { bkashNumber: settings.bkashSource },
+    postbackUrl: networks.length ? networks[0].postbackUrl : ''
+  };
 }
 
 /* ---------------------------------- offers -------------------------------- */
@@ -410,27 +564,33 @@ async function fetchOgadsOffers(req, apiKey, ip) {
   }
 }
 
+// OGAds has a live Offer API adapter. Other networks in the list receive
+// postbacks and have their own postback URL. OFFERS_JSON supplies fallback
+// offers for the first enabled network when no live adapter is configured.
 async function getRawOffers(req, settings, ip) {
-  const network = settings.networks.includes('ogads') ? 'ogads' : settings.networks[0] || 'ogads';
+  const enabled = settings.networks.filter((n) => n.enabled !== false);
+  if (!enabled.length) return { network: '', raw: [], source: 'none' };
   const fallback = parseJsonArrayEnv('OFFERS_JSON') || [];
+  const ogads = enabled.find((n) => n.id === 'ogads');
+  const first = ogads || enabled[0];
 
-  if (network === 'ogads' && settings.ogadsApiKey) {
+  if (ogads && ogads.apiKey) {
     const cacheKey = sha256(cleanStr(ip, 80) + '|' + cleanStr(req.get('User-Agent'), 300)).slice(0, 32);
     const cached = offersCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
-      return { network, raw: cached.raw, source: 'ogads-cache' };
+      return { network: 'ogads', raw: cached.raw, source: 'ogads-cache' };
     }
     try {
-      const raw = await fetchOgadsOffers(req, settings.ogadsApiKey, ip);
+      const raw = await fetchOgadsOffers(req, ogads.apiKey, ip);
       if (offersCache.size > 500) offersCache.clear();
       offersCache.set(cacheKey, { expiresAt: Date.now() + OFFERS_CACHE_MS, raw });
-      return { network, raw, source: 'ogads' };
+      return { network: 'ogads', raw, source: 'ogads' };
     } catch (e) {
       console.error('OGAds offer fetch failed: ' + e.message);
-      return { network, raw: fallback, source: 'fallback' };
+      return { network: first.id, raw: fallback, source: 'fallback' };
     }
   }
-  return { network, raw: fallback, source: 'fallback' };
+  return { network: first.id, raw: fallback, source: 'fallback' };
 }
 
 /* ---------------------------------- module -------------------------------- */
@@ -439,7 +599,10 @@ module.exports = function mountAds(app, options) {
   const consoleSecret = String((options && options.consoleSecret) || '');
   const router = express.Router();
 
-  const firebase = { db: null, auth: null, failed: null };
+  const firebase = {
+    db: null, auth: null, credential: null, failed: null,
+    accessToken: '', accessTokenExpiresAt: 0
+  };
 
   function requireFirebase() {
     if (firebase.db && firebase.auth) return firebase;
@@ -461,7 +624,9 @@ module.exports = function mountAds(app, options) {
         throw new Error('project_id, client_email and private_key are required');
       }
       if (!admin.apps.length) {
-        admin.initializeApp({ credential: admin.credential.cert(info), projectId: info.project_id });
+        const credential = admin.credential.cert(info);
+        admin.initializeApp({ credential, projectId: info.project_id });
+        firebase.credential = credential;
       }
       firebase.db = admin.firestore();
       firebase.auth = admin.auth();
@@ -496,6 +661,16 @@ module.exports = function mountAds(app, options) {
     });
   }
 
+  /* ------------------------------- rate limits ------------------------------ */
+
+  router.use('/api', rateLimit({ scope: 'api', windowMs: 60000, max: 240 }));
+  router.use('/postback', rateLimit({ scope: 'postback', windowMs: 60000, max: 180 }));
+  router.use('/admin/ads', rateLimit({ scope: 'admin', windowMs: 60000, max: 240 }));
+
+  const nonceLimiter = rateLimit({ scope: 'nonce', windowMs: 60000, max: 20 });
+  const bindLimiter = rateLimit({ scope: 'bind', windowMs: 10 * 60 * 1000, max: 20 });
+  const cashoutLimiter = rateLimit({ scope: 'cashout', windowMs: 10 * 60 * 1000, max: 15 });
+
   /* ------------------------------- middleware ------------------------------ */
 
   async function requireUser(req, res, next) {
@@ -517,11 +692,42 @@ module.exports = function mountAds(app, options) {
     }
   }
 
-  function requireAdmin(req, res, next) {
+  // Console secret only: used by the web admin page (and claim-owner).
+  function requireConsoleSecret(req, res, next) {
     if (!safeEqual(req.get('X-Console-Secret'), consoleSecret)) {
       return res.status(401).json({ ok: false, error: 'bad secret', code: 'BAD_SECRET' });
     }
+    req.adminVia = 'console';
     next();
+  }
+
+  // Admin page sends X-Console-Secret. Admin Android app sends ONLY a Firebase
+  // ID token. Token access needs the exact owner uid AND admin === true claim.
+  function requireAdmin(req, res, next) {
+    if (safeEqual(req.get('X-Console-Secret'), consoleSecret)) {
+      req.adminVia = 'console';
+      return next();
+    }
+    const header = req.get('Authorization') || '';
+    const match = /^Bearer\s+(.+)$/i.exec(header);
+    if (!match) {
+      return res.status(401).json({ ok: false, code: 'AUTH_REQUIRED', error: 'Admin sign-in required.' });
+    }
+    (async () => {
+      const fb = requireFirebase();
+      let decoded;
+      try {
+        decoded = await fb.auth.verifyIdToken(match[1]);
+      } catch (e) {
+        throw new AppError(401, 'AUTH_INVALID', 'Admin sign-in expired. Sign in again.');
+      }
+      if (decoded.uid !== OWNER_UID || decoded.admin !== true) {
+        throw new AppError(403, 'ADMIN_NOT_ALLOWED', 'Not allowed: the owner admin claim is missing.');
+      }
+      req.auth = decoded;
+      req.adminVia = 'firebase';
+      next();
+    })().catch(next);
   }
 
   // Reads users/{uid} and checks the device hash and fingerprint hash that the
@@ -619,10 +825,157 @@ module.exports = function mountAds(app, options) {
       }));
   }
 
+  /* ---------------------------- Play Integrity ----------------------------- */
+
+  async function googleAccessToken() {
+    const fb = requireFirebase();
+    if (!fb.credential) {
+      throw new AppError(503, 'INTEGRITY_UNAVAILABLE', 'ডিভাইস যাচাইয়ের সার্ভার সেটআপ অসম্পূর্ণ।', {
+        detail: 'Service account credential is not available.'
+      });
+    }
+    if (fb.accessToken && fb.accessTokenExpiresAt > Date.now() + 60000) return fb.accessToken;
+    const token = await fb.credential.getAccessToken();
+    fb.accessToken = token.access_token;
+    fb.accessTokenExpiresAt = Date.now() + (Number(token.expires_in) || 3600) * 1000;
+    return fb.accessToken;
+  }
+
+  async function decodeIntegrityToken(integrityToken) {
+    let accessToken;
+    try {
+      accessToken = await googleAccessToken();
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      throw new AppError(502, 'INTEGRITY_UNAVAILABLE', 'ডিভাইস যাচাই করা যায়নি। একটু পরে আবার চেষ্টা করুন।', {
+        detail: 'Google access token failed: ' + e.message
+      });
+    }
+    const url = 'https://playintegrity.googleapis.com/v1/' + encodeURIComponent(APP_PACKAGE) + ':decodeIntegrityToken';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ integrityToken }),
+        signal: controller.signal
+      });
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+      if (!res.ok || !data || !data.tokenPayloadExternal) {
+        throw new AppError(502, 'INTEGRITY_UNAVAILABLE', 'ডিভাইস যাচাই করা যায়নি। একটু পরে আবার চেষ্টা করুন।', {
+          detail: 'Play Integrity decode failed: HTTP ' + res.status
+        });
+      }
+      return data.tokenPayloadExternal;
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      throw new AppError(502, 'INTEGRITY_UNAVAILABLE', 'ডিভাইস যাচাই করা যায়নি। একটু পরে আবার চেষ্টা করুন।', {
+        detail: 'Play Integrity request failed: ' + (e.message || 'network error')
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function consumeNonce(db, requestHash, uid, now) {
+    const ref = db.doc('integrity_nonces/' + requestHash);
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return false;
+      const data = snap.data() || {};
+      if (data.uid !== uid) return false;
+      if (data.usedAt) return false;
+      if (toMs(data.expiresAt) <= now) return false;
+      tx.update(ref, { usedAt: ts(now) });
+      return true;
+    });
+  }
+
+  // Verifies the Play Integrity token for uid. Returns { skipped, deviceOk }.
+  // Hard failures (missing/invalid token, wrong package, bad/used/expired
+  // request hash) throw. A failed device verdict only sets deviceOk=false so
+  // the bind route can block earning without rejecting sign-in.
+  async function verifyIntegrity(db, uid, now, integrityToken) {
+    if (process.env.PLAY_INTEGRITY_REQUIRED === '0') {
+      return { skipped: true, deviceOk: true, appRecognitionVerdict: 'SKIPPED', deviceRecognitionVerdict: [] };
+    }
+    const token = cleanStr(integrityToken, 20000);
+    if (!token) {
+      throw new AppError(403, 'INTEGRITY_REQUIRED', 'ডিভাইস যাচাই করা যায়নি। Google Play থেকে অ্যাপটি ইনস্টল করে আবার চেষ্টা করুন।');
+    }
+
+    const payload = await decodeIntegrityToken(token);
+    const details = payload.requestDetails || {};
+    const appIntegrity = payload.appIntegrity || {};
+    const deviceIntegrity = payload.deviceIntegrity || {};
+
+    const requestHash = cleanStr(details.requestHash, 200);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(requestHash)) {
+      throw new AppError(403, 'INTEGRITY_FAILED', 'ডিভাইস যাচাই ব্যর্থ হয়েছে। আবার চেষ্টা করুন।');
+    }
+    if (cleanStr(details.requestPackageName, 200) !== APP_PACKAGE) {
+      throw new AppError(403, 'INTEGRITY_FAILED', 'অ্যাপের প্যাকেজ যাচাই করা যায়নি।');
+    }
+    const tokenTime = Number(details.timestampMillis);
+    if (!Number.isFinite(tokenTime) || Math.abs(now - tokenTime) > 10 * 60 * 1000) {
+      throw new AppError(403, 'INTEGRITY_FAILED', 'ডিভাইস যাচাইয়ের সময় শেষ হয়েছে। আবার চেষ্টা করুন।');
+    }
+
+    const nonceOk = await consumeNonce(db, requestHash, uid, now);
+    if (!nonceOk) {
+      throw new AppError(403, 'INTEGRITY_FAILED', 'ডিভাইস যাচাইয়ের অনুরোধ পুরোনো বা আগে ব্যবহার হয়েছে। আবার চেষ্টা করুন।');
+    }
+
+    const verdict = cleanStr(appIntegrity.appRecognitionVerdict, 40);
+    const allowSideload = process.env.PLAY_INTEGRITY_ALLOW_SIDELOAD === '1';
+    const appOk = verdict === 'PLAY_RECOGNIZED' ||
+      (allowSideload && (verdict === 'UNRECOGNIZED_VERSION' || verdict === 'UNEVALUATED'));
+    if (!appOk) {
+      throw new AppError(403, 'INTEGRITY_FAILED', 'অ্যাপের সাইন বা উৎস যাচাই করা যায়নি। Google Play থেকে অ্যাপটি ইনস্টল করুন।', {
+        detail: 'appRecognitionVerdict=' + (verdict || 'missing')
+      });
+    }
+
+    const verdicts = Array.isArray(deviceIntegrity.deviceRecognitionVerdict) ? deviceIntegrity.deviceRecognitionVerdict : [];
+    const deviceOk = verdicts.includes('MEETS_DEVICE_INTEGRITY') || verdicts.includes('MEETS_STRONG_INTEGRITY');
+    return { skipped: false, deviceOk, appRecognitionVerdict: verdict, deviceRecognitionVerdict: verdicts };
+  }
+
+  /* ------------------------- POST /api/integrity/nonce ---------------------- */
+
+  router.post(
+    '/api/integrity/nonce',
+    nonceLimiter,
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const nonce = crypto.randomBytes(32).toString('hex');
+      const requestHash = base64UrlSha256(nonce);
+      await db.doc('integrity_nonces/' + requestHash).set({
+        uid: req.auth.uid,
+        createdAt: ts(now),
+        expiresAt: ts(now + NONCE_MS),
+        usedAt: null
+      });
+      res.json({
+        ok: true,
+        nonce,
+        requestHash,
+        cloudProjectNumber: CLOUD_PROJECT_NUMBER,
+        expiresAt: iso(now + NONCE_MS)
+      });
+    })
+  );
+
   /* ----------------------------- POST /api/device/bind ---------------------- */
 
   router.post(
     '/api/device/bind',
+    bindLimiter,
     requireUser,
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
@@ -643,8 +996,16 @@ module.exports = function mountAds(app, options) {
       const deviceId = sha256(androidId);
       const email = cleanStr(req.auth.email || body.email, 200);
 
+      const risk = body.deviceRisk && typeof body.deviceRisk === 'object' ? body.deviceRisk : {};
+      const rooted = risk.rooted === true;
+      const emulator = risk.emulator === true;
+
       // This can throw VPN_BLOCKED and write the 24h block before the transaction.
       const ipInfo = await guardIp(db, req, uid, now, null);
+
+      // Play Integrity check (unless PLAY_INTEGRITY_REQUIRED=0). A bad device
+      // verdict blocks earning; it does not stop the user from signing in.
+      const integrity = await verifyIntegrity(db, uid, now, body.integrityToken);
 
       const lockRef = db.doc('device_locks/' + deviceId);
       const userRef = db.doc('users/' + uid);
@@ -655,7 +1016,6 @@ module.exports = function mountAds(app, options) {
         const lockSnap = await tx.get(lockRef);
         const userSnap = await tx.get(userRef);
         const ipSnap = await tx.get(ipRef);
-
 
         const lock = lockSnap.exists ? lockSnap.data() || {} : null;
         const existing = userSnap.exists ? userSnap.data() || {} : null;
@@ -693,7 +1053,6 @@ module.exports = function mountAds(app, options) {
             } else if (existingHoldUntil > now) {
               holdUntil = existingHoldUntil;
             } else {
-              // The 24h hold is over: release it and bind the account.
               uids.push(uid);
               holds[holdIndex] = Object.assign({}, hold, { releasedAt: ts(now) });
               ipPatch = { uids, holds, updatedAt: ts(now) };
@@ -721,6 +1080,19 @@ module.exports = function mountAds(app, options) {
         const ipHistory = existing && Array.isArray(existing.ipHistory) ? existing.ipHistory.slice(-19) : [];
         if (!ipHistory.includes(ipInfo.ipHash)) ipHistory.push(ipInfo.ipHash);
 
+        // Root / emulator / failed device verdict: sticky earning block.
+        // Only the owner's "reset device lock" clears it.
+        const newFlags = [];
+        if (rooted) newFlags.push('root_detected');
+        if (emulator) newFlags.push('emulator_detected');
+        if (!integrity.skipped && integrity.deviceOk === false) newFlags.push('device_integrity_failed');
+        const wasBlocked = !!(existing && existing.earningBlocked === true);
+        const nowBlocked = wasBlocked || newFlags.length > 0;
+        const flags = Array.from(new Set([...(existing && Array.isArray(existing.flags) ? existing.flags : []), ...newFlags]));
+        const blockedReason = wasBlocked
+          ? (cleanStr(existing.earningBlockedReason, 60) || 'device_risk')
+          : (newFlags[0] || '');
+
         const user = Object.assign({}, existing || {}, {
           uid,
           email: email || (existing && existing.email) || '',
@@ -730,8 +1102,12 @@ module.exports = function mountAds(app, options) {
           points: existing && Number.isFinite(Number(existing.points)) ? Number(existing.points) : 0,
           totalPaidTaka: existing && Number.isFinite(Number(existing.totalPaidTaka)) ? Number(existing.totalPaidTaka) : 0,
           ipHistory,
-          flags: existing && Array.isArray(existing.flags) ? existing.flags : [],
+          flags,
+          earningBlocked: nowBlocked,
+          earningBlockedReason: blockedReason || null,
           bannedUntil: (existing && existing.bannedUntil) || null,
+          // A 24h IP hold that has expired is cleared here (merge:true needs an explicit null).
+          holdUntil: null,
           breakUntil: session.breakUntil ? ts(session.breakUntil) : null,
           sessionStartAt: ts(session.sessionStartAt),
           createdAt: (existing && existing.createdAt) || ts(now),
@@ -739,7 +1115,6 @@ module.exports = function mountAds(app, options) {
           updatedAt: ts(now),
           deviceBoundAt: (existing && existing.deviceBoundAt) || ts(now)
         });
-        if (existing && existing.holdUntil && toMs(existing.holdUntil) <= now) delete user.holdUntil;
 
         tx.set(
           lockRef,
@@ -829,6 +1204,17 @@ module.exports = function mountAds(app, options) {
       }
       await ref.update({ lastSeen: ts(now), updatedAt: ts(now) });
 
+      if (user.earningBlocked === true) {
+        return res.json({
+          ok: true,
+          offers: [],
+          session: sessionOut(session, now),
+          source: 'blocked',
+          notice: userOut(user, uid).earningBlockedMessage,
+          serverNow: iso(now)
+        });
+      }
+
       if (session.state === 'break') {
         return res.json({
           ok: true,
@@ -879,7 +1265,7 @@ module.exports = function mountAds(app, options) {
         offers,
         session: sessionOut(session, now),
         source,
-        notice: offers.length ? '' : 'এখন কোনো অফার নেই। একটু পরে আবার দেখুন।',
+        notice: offers.length ? '' : (source === 'none' ? 'এখন কোনো নেটওয়ার্ক চালু নেই।' : 'এখন কোনো অফার নেই। একটু পরে আবার দেখুন।'),
         serverNow: iso(now)
       });
     })
@@ -889,6 +1275,7 @@ module.exports = function mountAds(app, options) {
 
   router.post(
     '/api/cashout',
+    cashoutLimiter,
     requireUser,
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
@@ -903,6 +1290,10 @@ module.exports = function mountAds(app, options) {
       if (!bkashNumber) {
         throw new AppError(400, 'BAD_BKASH', 'সঠিক bKash নম্বর দিন (যেমন 01XXXXXXXXX)।');
       }
+
+      // Cash-out also needs a fresh Play Integrity token when enabled. A failed
+      // device verdict does not block cash-out of already earned points.
+      await verifyIntegrity(db, uid, now, req.body && req.body.integrityToken);
 
       const payoutRef = db.collection('payouts').doc();
       const result = await db.runTransaction(async (tx) => {
@@ -962,21 +1353,25 @@ module.exports = function mountAds(app, options) {
     const now = Date.now();
     const network = cleanStr(req.params.network, 30).toLowerCase();
     const settings = await loadSettings(db);
+    const net = validNetworkId(network) ? settings.networks.find((n) => n.id === network) : null;
 
-    if (!settings.networks.includes(network)) {
+    if (!net) {
       return res.status(404).json({ ok: false, error: 'unknown network', code: 'UNKNOWN_NETWORK' });
     }
-    if (!settings.postbackSecret) {
+    if (net.enabled === false) {
+      return res.status(403).json({ ok: false, error: 'network is disabled', code: 'NETWORK_DISABLED' });
+    }
+    if (!net.postbackSecret) {
       return res.status(503).json({
         ok: false,
-        error: 'postback secret is not set (POSTBACK_SECRET or admin page)',
+        error: 'postback secret is not set for this network',
         code: 'POSTBACK_NOT_CONFIGURED'
       });
     }
 
     const source = Object.assign({}, req.query || {}, req.body || {});
     const givenSecret = cleanStr(source.secret || req.get('X-Postback-Secret'), 500);
-    if (!safeEqual(givenSecret, settings.postbackSecret)) {
+    if (!safeEqual(givenSecret, net.postbackSecret)) {
       return res.status(401).json({ ok: false, error: 'bad postback secret', code: 'BAD_SECRET' });
     }
 
@@ -1055,6 +1450,7 @@ module.exports = function mountAds(app, options) {
       if (!user.deviceId) return reject('not_bound');
       if (toMs(user.bannedUntil) > now) return reject('vpn_blocked');
       if (toMs(user.holdUntil) > now) return reject('ip_hold');
+      if (user.earningBlocked === true) return reject('earning_blocked');
       if (session.state === 'break') return reject('break', { breakUntil: ts(session.breakUntil) });
 
       const currentPoints = Math.max(0, Math.floor(Number(user.points) || 0));
@@ -1120,7 +1516,65 @@ module.exports = function mountAds(app, options) {
   router.get('/postback/:network', asyncRoute(handlePostback));
   router.post('/postback/:network', asyncRoute(handlePostback));
 
-  /* ----------------------------- /admin/ads/* ------------------------------- */
+  /* ----------------------------- network storage ---------------------------- */
+
+  async function saveNetworks(db, mutator) {
+    const ref = db.doc('settings/ads_app');
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const raw = snap.exists ? snap.data() || {} : {};
+      let networks = normalizeStoredNetworks(raw);
+      if (!networks.length) networks = [defaultOgadsNetwork(raw)];
+      const next = mutator(networks);
+      tx.set(ref, { networks: next, updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+    });
+  }
+
+  function netIdParam(req) {
+    const id = cleanStr(req.params.id, 30).toLowerCase();
+    if (!validNetworkId(id)) throw new AppError(400, 'BAD_NETWORK_ID', 'Network id is not valid.');
+    return id;
+  }
+
+  /* ------------------------------ admin: identity --------------------------- */
+
+  router.get(
+    '/admin/ads/me',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      res.json({
+        ok: true,
+        via: req.adminVia,
+        uid: req.auth ? req.auth.uid : 'console-secret',
+        email: req.auth ? cleanStr(req.auth.email, 200) : ''
+      });
+    })
+  );
+
+  // Console secret only. Sets the custom claim the admin app needs. The owner
+  // must already exist in Firebase Auth (sign in once with the owner Gmail).
+  router.post(
+    '/admin/ads/claim-owner',
+    rateLimit({ scope: 'claim-owner', windowMs: 10 * 60 * 1000, max: 10 }),
+    requireConsoleSecret,
+    asyncRoute(async (req, res) => {
+      const fb = requireFirebase();
+      let user;
+      try {
+        user = await fb.auth.getUser(OWNER_UID);
+      } catch (e) {
+        if (e && e.code === 'auth/user-not-found') {
+          throw new AppError(404, 'OWNER_NOT_IN_FIREBASE', 'Owner account is not in Firebase Auth yet. Sign in once with the owner Gmail in the admin app, then press this button again.');
+        }
+        throw e;
+      }
+      const claims = Object.assign({}, user.customClaims || {}, { admin: true });
+      await fb.auth.setCustomUserClaims(OWNER_UID, claims);
+      res.json({ ok: true, uid: OWNER_UID, email: cleanStr(user.email, 200), claim: { admin: true }, message: 'Admin claim set. Sign out and sign in again in the admin app.' });
+    })
+  );
+
+  /* ------------------------------ admin: settings --------------------------- */
 
   router.get(
     '/admin/ads/settings',
@@ -1128,18 +1582,7 @@ module.exports = function mountAds(app, options) {
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
       const settings = await loadSettings(db);
-      const network = settings.networks[0] || 'ogads';
-      res.json({
-        ok: true,
-        settings: {
-          ogadsApiKey: settings.ogadsApiKey,
-          postbackSecret: settings.postbackSecret,
-          bkashNumber: settings.bkashNumber,
-          networks: settings.networks
-        },
-        sources: settings.sources,
-        postbackUrl: buildPostbackUrl(req, network, settings.postbackSecret || '')
-      });
+      res.json(Object.assign({ ok: true }, adminState(req, settings)));
     })
   );
 
@@ -1151,8 +1594,6 @@ module.exports = function mountAds(app, options) {
       const body = req.body || {};
       const patch = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
 
-      if (body.ogadsApiKey !== undefined) patch.ogadsApiKey = cleanStr(body.ogadsApiKey, 500);
-      if (body.postbackSecret !== undefined) patch.postbackSecret = cleanStr(body.postbackSecret, 500);
       if (body.bkashNumber !== undefined) {
         const raw = cleanStr(body.bkashNumber, 40);
         if (raw) {
@@ -1165,33 +1606,143 @@ module.exports = function mountAds(app, options) {
           patch.bkashNumber = '';
         }
       }
-      if (body.networks !== undefined) {
-        const networks = parseNetworks(body.networks);
-        if (!networks.length) {
-          throw new AppError(400, 'BAD_NETWORKS', 'Give at least one network, for example: ogads');
-        }
-        patch.networks = networks;
-      }
-      if (patch.postbackSecret !== undefined && patch.postbackSecret && patch.postbackSecret.length < 16) {
-        throw new AppError(400, 'WEAK_SECRET', 'The postback secret must be at least 16 characters. Use 32 random characters.');
+
+      // Backward compatibility for callers that still send the old OGAds fields.
+      if (body.ogadsApiKey !== undefined || body.postbackSecret !== undefined) {
+        await saveNetworks(db, (networks) => {
+          const ogads = networks.find((n) => n.id === 'ogads');
+          if (!ogads) return networks;
+          if (body.ogadsApiKey !== undefined) ogads.apiKey = cleanStr(body.ogadsApiKey, 500);
+          if (body.postbackSecret !== undefined) {
+            const secret = cleanStr(body.postbackSecret, 500);
+            if (secret && secret.length < MIN_SECRET_LEN) {
+              throw new AppError(400, 'WEAK_SECRET', 'The postback secret must be at least 16 characters.');
+            }
+            ogads.postbackSecret = secret;
+          }
+          ogads.updatedAt = ts(Date.now());
+          return networks;
+        });
       }
 
-      await db.doc('settings/ads_app').set(patch, { merge: true });
+      if (Object.keys(patch).length > 1) {
+        await db.doc('settings/ads_app').set(patch, { merge: true });
+      }
       const settings = await loadSettings(db);
-      res.json({
-        ok: true,
-        settings: {
-          ogadsApiKey: settings.ogadsApiKey,
-          postbackSecret: settings.postbackSecret,
-          bkashNumber: settings.bkashNumber,
-          networks: settings.networks
-        },
-        sources: settings.sources,
-        postbackUrl: buildPostbackUrl(req, settings.networks[0] || 'ogads', settings.postbackSecret || ''),
-        note: 'Environment variables in Railway win over values saved here.'
-      });
+      res.json(Object.assign({ ok: true, note: 'Environment variables in Railway win over values saved here.' }, adminState(req, settings)));
     })
   );
+
+  /* --------------------------- admin: network manager ----------------------- */
+
+  router.post(
+    '/admin/ads/networks',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const body = req.body || {};
+      const name = cleanNetworkName(body.name);
+      if (name.length < 2) throw new AppError(400, 'BAD_NAME', 'Network name must be 2 to 40 characters.');
+      const apiKey = cleanStr(body.apiKey, 500);
+      if (apiKey.length < 4) throw new AppError(400, 'BAD_API_KEY', 'API key is required (at least 4 characters).');
+      const postbackSecret = cleanStr(body.postbackSecret, 500);
+      if (postbackSecret.length < MIN_SECRET_LEN) {
+        throw new AppError(400, 'WEAK_SECRET', 'Postback secret must be at least 16 characters.');
+      }
+      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+        throw new AppError(400, 'BAD_ENABLED', 'enabled must be true or false.');
+      }
+      const enabled = body.enabled !== false;
+      const now = Date.now();
+      let createdId = '';
+
+      await saveNetworks(db, (networks) => {
+        if (networks.length >= MAX_NETWORKS) {
+          throw new AppError(400, 'TOO_MANY_NETWORKS', 'You can add at most ' + MAX_NETWORKS + ' networks.');
+        }
+        const base = slugifyNetwork(name) || ('net-' + crypto.randomBytes(4).toString('hex'));
+        let id = base;
+        let suffix = 2;
+        while (networks.some((n) => n.id === id)) {
+          id = (base.slice(0, 27) + '-' + suffix).slice(0, 30);
+          suffix += 1;
+        }
+        createdId = id;
+        networks.push({ id, name, apiKey, postbackSecret, enabled, createdAt: ts(now), updatedAt: ts(now) });
+        return networks;
+      });
+
+      const settings = await loadSettings(db);
+      res.json(Object.assign({ ok: true, id: createdId }, adminState(req, settings)));
+    })
+  );
+
+  router.post(
+    '/admin/ads/networks/:id',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const id = netIdParam(req);
+      const body = req.body || {};
+      const now = Date.now();
+
+      if (body.name !== undefined) {
+        const name = cleanNetworkName(body.name);
+        if (name.length < 2) throw new AppError(400, 'BAD_NAME', 'Network name must be 2 to 40 characters.');
+      }
+      if (body.apiKey !== undefined && cleanStr(body.apiKey, 500) !== '' && cleanStr(body.apiKey, 500).length < 4) {
+        throw new AppError(400, 'BAD_API_KEY', 'API key must be at least 4 characters.');
+      }
+      let newSecret = null;
+      if (body.postbackSecret !== undefined) {
+        const secret = cleanStr(body.postbackSecret, 500);
+        if (secret && secret.length < MIN_SECRET_LEN) {
+          throw new AppError(400, 'WEAK_SECRET', 'Postback secret must be at least 16 characters.');
+        }
+        if (secret) newSecret = secret;
+      }
+      if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+        throw new AppError(400, 'BAD_ENABLED', 'enabled must be true or false.');
+      }
+
+      await saveNetworks(db, (networks) => {
+        const net = networks.find((n) => n.id === id);
+        if (!net) throw new AppError(404, 'NETWORK_NOT_FOUND', 'Network not found: ' + id);
+        if (body.name !== undefined) net.name = cleanNetworkName(body.name);
+        if (body.apiKey !== undefined) {
+          const apiKey = cleanStr(body.apiKey, 500);
+          if (apiKey) net.apiKey = apiKey;
+        }
+        if (newSecret) net.postbackSecret = newSecret;
+        if (body.enabled !== undefined) net.enabled = body.enabled;
+        net.updatedAt = ts(now);
+        return networks;
+      });
+
+      const settings = await loadSettings(db);
+      res.json(Object.assign({ ok: true, id }, adminState(req, settings)));
+    })
+  );
+
+  router.post(
+    '/admin/ads/networks/:id/delete',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const id = netIdParam(req);
+      await saveNetworks(db, (networks) => {
+        const index = networks.findIndex((n) => n.id === id);
+        if (index < 0) throw new AppError(404, 'NETWORK_NOT_FOUND', 'Network not found: ' + id);
+        if (networks.length <= 1) throw new AppError(400, 'LAST_NETWORK', 'At least one network must stay.');
+        networks.splice(index, 1);
+        return networks;
+      });
+      const settings = await loadSettings(db);
+      res.json(Object.assign({ ok: true, deleted: id }, adminState(req, settings)));
+    })
+  );
+
+  /* --------------------------------- admin: users --------------------------- */
 
   router.get(
     '/admin/ads/users',
@@ -1210,6 +1761,8 @@ module.exports = function mountAds(app, options) {
         .map((doc) => {
           const u = doc.data() || {};
           const points = Math.max(0, Number(u.points) || 0);
+          const holdMs = toMs(u.holdUntil);
+          const bannedMs = toMs(u.bannedUntil);
           return {
             uid: doc.id,
             email: cleanStr(u.email, 200),
@@ -1220,9 +1773,12 @@ module.exports = function mountAds(app, options) {
             fingerprint: u.fingerprint || null,
             lastSeen: iso(toMs(u.lastSeen) || toMs(u.updatedAt)),
             createdAt: iso(toMs(u.createdAt)),
-            holdUntil: iso(toMs(u.holdUntil)),
-            bannedUntil: iso(toMs(u.bannedUntil)),
-            blocked: toMs(u.bannedUntil) > now || toMs(u.holdUntil) > now
+            holdUntil: holdMs > now ? iso(holdMs) : null,
+            bannedUntil: bannedMs > now ? iso(bannedMs) : null,
+            blocked: bannedMs > now || holdMs > now,
+            earningBlocked: u.earningBlocked === true,
+            earningBlockedReason: u.earningBlocked === true ? cleanStr(u.earningBlockedReason, 60) : '',
+            flags: Array.isArray(u.flags) ? u.flags.slice(0, 20) : []
           };
         })
         .sort((a, b) => (Date.parse(b.lastSeen || 0) || 0) - (Date.parse(a.lastSeen || 0) || 0));
@@ -1255,21 +1811,29 @@ module.exports = function mountAds(app, options) {
             lockRemoved = true;
           }
         }
+        // Owner reset also clears an earning block (root/emulator/integrity).
+        const oldFlags = Array.isArray(user.flags) ? user.flags : [];
+        const flags = oldFlags.filter((f) => !['root_detected', 'emulator_detected', 'device_integrity_failed'].includes(f));
         // Firestore requires all reads before writes; get() above is the last read.
         tx.update(userRef, {
           deviceId: admin.firestore.FieldValue.delete(),
           fingerprint: admin.firestore.FieldValue.delete(),
           fingerprintHash: admin.firestore.FieldValue.delete(),
           deviceBoundAt: admin.firestore.FieldValue.delete(),
+          earningBlocked: admin.firestore.FieldValue.delete(),
+          earningBlockedReason: admin.firestore.FieldValue.delete(),
+          flags,
           updatedAt: ts(now)
         });
         return { missing: false, lockRemoved, deviceId };
       });
 
       if (result.missing) throw new AppError(404, 'USER_NOT_FOUND', 'User not found: ' + uid);
-      res.json({ ok: true, uid, lockRemoved: result.lockRemoved, message: 'Device lock reset. The user can bind again.' });
+      res.json({ ok: true, uid, lockRemoved: result.lockRemoved, message: 'Device lock and earning block reset. The user can bind again.' });
     })
   );
+
+  /* -------------------------------- admin: payouts -------------------------- */
 
   router.get(
     '/admin/ads/payouts',
