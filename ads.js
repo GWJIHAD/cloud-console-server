@@ -1,0 +1,1368 @@
+// ads.js — k24 rewards app back-end for cloud-console-server.
+//
+// Mounted by server.js BEFORE the console route guard. Existing routes
+// (/health, /exec, /ls, /cat, /rm) are not changed by this file.
+//
+// App routes (Firebase ID token in "Authorization: Bearer <token>"):
+//   POST /api/device/bind          bind one Google account to one phone, forever
+//   POST /api/session/heartbeat    server clock: 2h earn, 2h break
+//   GET  /api/offers               rotated network offers (never in a WebView)
+//   POST /api/cashout              request a manual bKash payout (min 50 taka)
+//
+// Network route:
+//   GET|POST /postback/:network    server-to-server credit (secret + idempotent)
+//
+// Owner routes (X-Console-Secret, the same secret as CONSOLE_SECRET):
+//   GET  /admin/ads/settings
+//   POST /admin/ads/settings
+//   GET  /admin/ads/users
+//   POST /admin/ads/users/:uid/reset-device
+//   GET  /admin/ads/payouts
+//   POST /admin/ads/payouts/:id/status
+//
+// Environment:
+//   FIREBASE_SERVICE_ACCOUNT  service-account JSON as one line (required for /api and /admin/ads)
+//   POSTBACK_SECRET           secret used in the network postback URL (or set it in the admin page)
+//   OGADS_API_KEY             OGAds Offer API v2 key (or set it in the admin page)
+//   OGADS_API_URL             default https://appcomplete.org/api/v2
+//   OGADS_CTYPE               optional bitwise filter, default "1|2" (CPI | CPA)
+//   OFFER_NETWORKS            comma list, default "ogads"
+//   OFFERS_JSON               optional JSON array fallback for offers
+//   USD_BDT_RATE              default 120
+//   BKASH_NUMBER              optional, shown in the admin page
+//   PUBLIC_BASE_URL           optional, used to build the postback URL
+//   IP_LOOKUP_DISABLED=1      optional, skip the VPN/datacenter lookup (local tests)
+//   IP_API_URL                optional, default http://ip-api.com/json/
+//
+// Money rule: 100 points = 1 taka (1 point = 1 poisha). A conversion pays
+// payout (USD) x USD_BDT_RATE taka. Half goes to the user as points, half is
+// recorded as owner share. Points are credited ONLY here, from a postback.
+
+'use strict';
+
+const crypto = require('crypto');
+const express = require('express');
+const admin = require('firebase-admin');
+
+const SESSION_MS = 2 * 60 * 60 * 1000; // 2 hours earning
+const BREAK_MS = 2 * 60 * 60 * 1000; // 2 hours break, then auto-lift
+const VPN_BLOCK_MS = 24 * 60 * 60 * 1000; // 24 hours
+const IP_HOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_ACCOUNTS_PER_IP = 2;
+const MIN_CASHOUT_TAKA = 50;
+const POINTS_PER_TAKA = 100;
+const MSG_DEVICE_LOCKED = 'এই ফোনে অন্য একাউন্ট চলবে না';
+const MSG_CLONE = 'ক্লোন বা ডুয়াল অ্যাপে এই অ্যাপ চলবে না।';
+const MSG_VPN = 'VPN বা ডাটা সেন্টারের নেটওয়ার্ক থেকে অ্যাক্সেস ২৪ ঘণ্টার জন্য বন্ধ আছে।';
+const MSG_IP_HOLD = 'এই ইন্টারনেট থেকে অনেকগুলো একাউন্ট খোলা হয়েছে। ২৪ ঘণ্টা পরে আবার চেষ্টা করুন।';
+const MSG_NOT_CONFIGURED =
+  'সার্ভার এখনো সেটআপ হয়নি। (Server not configured: FIREBASE_SERVICE_ACCOUNT is missing.)';
+const DEFAULT_NETWORKS = ['ogads'];
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+class AppError extends Error {
+  constructor(status, code, message, extra) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.detail = (extra && extra.detail) || '';
+    this.retryAt = (extra && extra.retryAt) || 0;
+  }
+}
+
+/* --------------------------------- helpers -------------------------------- */
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a || ''), 'utf8');
+  const right = Buffer.from(String(b || ''), 'utf8');
+  if (left.length !== right.length) return false;
+  try {
+    return crypto.timingSafeEqual(left, right);
+  } catch (e) {
+    return false;
+  }
+}
+
+function cleanStr(value, max) {
+  if (value === undefined || value === null) return '';
+  return String(value).trim().slice(0, max || 200);
+}
+
+function toMs(value) {
+  if (!value) return 0;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function ts(ms) {
+  return admin.firestore.Timestamp.fromMillis(ms);
+}
+
+function iso(ms) {
+  return ms ? new Date(ms).toISOString() : null;
+}
+
+function parseNetworks(value) {
+  let list = [];
+  if (Array.isArray(value)) list = value;
+  else if (typeof value === 'string') list = value.split(',');
+  return list
+    .map((item) => cleanStr(item, 40).toLowerCase())
+    .filter((item) => /^[a-z0-9_-]{2,30}$/.test(item))
+    .filter((item, index, all) => all.indexOf(item) === index)
+    .slice(0, 10);
+}
+
+function parseJsonArrayEnv(name) {
+  const raw = process.env[name];
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch (e) {
+    console.error(name + ' is not valid JSON: ' + e.message);
+    return null;
+  }
+}
+
+function clientIp(req) {
+  let ip = String(req.ip || (req.socket && req.socket.remoteAddress) || '').trim();
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  return ip;
+}
+
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  if (ip === '::1' || ip === '127.0.0.1') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) return true;
+  const m = /^172\.(\d+)\./.exec(ip);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+const ipLookupCache = new Map();
+const IP_CACHE_MS = 6 * 60 * 60 * 1000;
+
+async function lookupIp(ip) {
+  if (process.env.IP_LOOKUP_DISABLED === '1' || isPrivateIp(ip)) {
+    return { blocked: false, checked: false };
+  }
+  const cached = ipLookupCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) return cached.result;
+
+  let result = { blocked: false, checked: false };
+  try {
+    const base = process.env.IP_API_URL || 'http://ip-api.com/json/';
+    const url = base + encodeURIComponent(ip) + '?fields=status,proxy,hosting,country';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.status === 'success') {
+          result = {
+            blocked: data.proxy === true || data.hosting === true,
+            checked: true,
+            country: cleanStr(data.country, 60)
+          };
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    // If the lookup service is down, do not block real users. The lookup runs
+    // again after the short failure cache below expires.
+    result = { blocked: false, checked: false };
+  }
+
+  if (ipLookupCache.size > 2000) ipLookupCache.clear();
+  ipLookupCache.set(ip, { expiresAt: Date.now() + (result.checked ? IP_CACHE_MS : 5 * 60 * 1000), result });
+  return result;
+}
+
+/* ---------------------------------- money --------------------------------- */
+
+function pointsToTaka(points) {
+  return Math.floor(Math.max(0, Number(points) || 0) / POINTS_PER_TAKA);
+}
+
+function usdToShares(payoutUsd, rate) {
+  // 1 taka = 100 poisha = 100 points, so 1 point is 1 poisha.
+  const grossPaise = Math.round(payoutUsd * rate * 100);
+  const userPoints = Math.floor(grossPaise / 2);
+  const ownerPoints = grossPaise - userPoints;
+  return { grossPaise, userPoints, ownerPoints };
+}
+
+function normalizeBkash(raw) {
+  let value = String(raw || '').replace(/[\s-]/g, '');
+  if (/^\+?8801[3-9]\d{8}$/.test(value)) value = '0' + value.replace(/^\+?880/, '');
+  if (!/^01[3-9]\d{8}$/.test(value)) return '';
+  return value;
+}
+
+/* ------------------------------- fingerprint ------------------------------- */
+
+function readFingerprint(body) {
+  const f = body && body.fingerprint;
+  if (!f || typeof f !== 'object') {
+    throw new AppError(400, 'BAD_FINGERPRINT', 'ডিভাইসের তথ্য পাওয়া যায়নি। আবার চেষ্টা করুন।');
+  }
+  const out = {};
+  for (const key of ['model', 'screen', 'timezone', 'locale']) {
+    const value = cleanStr(f[key], 120);
+    if (!value) throw new AppError(400, 'BAD_FINGERPRINT', 'ডিভাইসের তথ্য অসম্পূর্ণ। আবার চেষ্টা করুন।');
+    out[key] = value;
+  }
+  return out;
+}
+
+function fingerprintHash(fingerprint) {
+  return sha256([fingerprint.model, fingerprint.screen, fingerprint.timezone, fingerprint.locale].join('|'));
+}
+
+/* ------------------------------ session clock ----------------------------- */
+
+// Pure function. Given the stored user fields and the server time, it returns
+// the session state. `changed` means the stored fields must be written back.
+function effectiveSession(user, now) {
+  const data = user || {};
+  let sessionStartAt = toMs(data.sessionStartAt);
+  const storedBreakUntil = toMs(data.breakUntil);
+
+  if (storedBreakUntil && now < storedBreakUntil) {
+    return { state: 'break', remainingMs: storedBreakUntil - now, sessionStartAt: sessionStartAt || 0, breakUntil: storedBreakUntil, changed: false };
+  }
+  if (storedBreakUntil && now >= storedBreakUntil) {
+    return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
+  }
+  if (!sessionStartAt) {
+    return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
+  }
+
+  const earnEndsAt = sessionStartAt + SESSION_MS;
+  if (now < earnEndsAt) {
+    return { state: 'earning', remainingMs: earnEndsAt - now, sessionStartAt, breakUntil: 0, changed: false };
+  }
+
+  const breakEndsAt = earnEndsAt + BREAK_MS;
+  if (now < breakEndsAt) {
+    return { state: 'break', remainingMs: breakEndsAt - now, sessionStartAt, breakUntil: breakEndsAt, changed: true };
+  }
+
+  // The user was away longer than the break. Start a fresh earning session.
+  return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
+}
+
+function sessionOut(session, now) {
+  return {
+    state: session.state,
+    remainingSeconds: Math.max(0, Math.ceil(session.remainingMs / 1000)),
+    sessionStartAt: iso(session.sessionStartAt),
+    breakUntil: iso(session.breakUntil),
+    serverNow: iso(now),
+    serverNowMs: now
+  };
+}
+
+function userOut(user, uid) {
+  const points = Math.max(0, Number(user && user.points) || 0);
+  return {
+    uid,
+    email: cleanStr(user && user.email, 200),
+    points,
+    taka: pointsToTaka(points),
+    totalPaidTaka: Number(user && user.totalPaidTaka) || 0,
+    deviceId: cleanStr(user && user.deviceId, 128),
+    holdUntil: iso(toMs(user && user.holdUntil)),
+    bannedUntil: iso(toMs(user && user.bannedUntil))
+  };
+}
+
+/* ------------------------------- app settings ----------------------------- */
+
+function defaultSettings() {
+  return { ogadsApiKey: '', postbackSecret: '', bkashNumber: '', networks: [] };
+}
+
+async function loadSettings(db) {
+  const envKey = cleanStr(process.env.OGADS_API_KEY, 500);
+  const envPostback = cleanStr(process.env.POSTBACK_SECRET, 500);
+  const envBkash = cleanStr(process.env.BKASH_NUMBER, 40);
+  const envNetworks = parseNetworks(process.env.OFFER_NETWORKS);
+
+  let stored = {};
+  if (db) {
+    try {
+      const snap = await db.doc('settings/ads_app').get();
+      stored = snap.exists ? snap.data() || {} : {};
+    } catch (e) {
+      console.error('settings/ads_app read failed: ' + e.message);
+    }
+  }
+
+  const storedKey = cleanStr(stored.ogadsApiKey, 500);
+  const storedPostback = cleanStr(stored.postbackSecret, 500);
+  const storedBkash = cleanStr(stored.bkashNumber, 40);
+  const storedNetworks = parseNetworks(stored.networks);
+  const networks = envNetworks.length ? envNetworks : storedNetworks.length ? storedNetworks : DEFAULT_NETWORKS;
+
+  return {
+    ogadsApiKey: envKey || storedKey,
+    postbackSecret: envPostback || storedPostback,
+    bkashNumber: envBkash || storedBkash,
+    networks,
+    sources: {
+      ogadsApiKey: envKey ? 'env' : storedKey ? 'firestore' : 'none',
+      postbackSecret: envPostback ? 'env' : storedPostback ? 'firestore' : 'none',
+      bkashNumber: envBkash ? 'env' : storedBkash ? 'firestore' : 'none',
+      networks: envNetworks.length ? 'env' : storedNetworks.length ? 'firestore' : 'default'
+    }
+  };
+}
+
+function publicBase(req) {
+  const envBase = cleanStr(process.env.PUBLIC_BASE_URL, 300).replace(/\/+$/, '');
+  if (/^https?:\/\//i.test(envBase)) return envBase;
+  return req.protocol + '://' + req.get('host');
+}
+
+function buildPostbackUrl(req, network, secret) {
+  const base = publicBase(req);
+  const sec = encodeURIComponent(secret || 'POSTBACK_SECRET');
+  return (
+    base +
+    '/postback/' +
+    encodeURIComponent(network || 'ogads') +
+    '?secret=' +
+    sec +
+    '&user={aff_sub4}&txn={aff_sub5}&payout={payout}&offer={offer_id}&ip={session_ip}'
+  );
+}
+
+/* ---------------------------------- offers -------------------------------- */
+
+const offersCache = new Map();
+const OFFERS_CACHE_MS = 5 * 60 * 1000;
+
+function normalizeOffers(raw, network) {
+  const list = Array.isArray(raw) ? raw : raw && Array.isArray(raw.offers) ? raw.offers : [];
+  const out = [];
+  let index = 0;
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const url = cleanStr(item.url || item.tracking_link || item.trackingLink || item.link || item.offer_url || item.offerUrl, 2000);
+    if (!/^https:\/\//i.test(url)) continue;
+    const payoutRaw = item.payout !== undefined ? item.payout : item.amount !== undefined ? item.amount : item.revenue;
+    const payoutUsd = Number(payoutRaw);
+    const title = cleanStr(item.name || item.title || item.offer_name || item.offerName || 'অফার', 120) || 'অফার';
+    const description = cleanStr(item.description || item.desc || item.instructions || item.ad_copy || '', 300);
+    const image = cleanStr(item.image || item.image_url || item.icon || item.thumbnail || item.creative || '', 1000);
+    const id = cleanStr(item.id || item.offer_id || item.offerId || item.campaign_id || 'offer-' + index, 100);
+    out.push({
+      id: id || 'offer-' + index,
+      network,
+      title,
+      description,
+      image: /^https:\/\//i.test(image) ? image : '',
+      url,
+      payoutUsd: Number.isFinite(payoutUsd) && payoutUsd > 0 ? payoutUsd : 0
+    });
+    index += 1;
+  }
+  return out;
+}
+
+async function fetchOgadsOffers(req, apiKey, ip) {
+  const endpoint = cleanStr(process.env.OGADS_API_URL, 300) || 'https://appcomplete.org/api/v2';
+  const params = new URLSearchParams();
+  params.set('ip', ip || '127.0.0.1');
+  params.set('user_agent', cleanStr(req.get('User-Agent'), 300) || 'k24-app');
+  params.set('lang', 'bn');
+  params.set('max', '20');
+  params.set('ctype', cleanStr(process.env.OGADS_CTYPE, 20) || '1|2');
+  params.set('aff_sub4', cleanStr(req.auth && req.auth.uid, 100));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(endpoint + (endpoint.includes('?') ? '&' : '?') + params.toString(), {
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error('OGAds answered HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getRawOffers(req, settings, ip) {
+  const network = settings.networks.includes('ogads') ? 'ogads' : settings.networks[0] || 'ogads';
+  const fallback = parseJsonArrayEnv('OFFERS_JSON') || [];
+
+  if (network === 'ogads' && settings.ogadsApiKey) {
+    const cacheKey = sha256(cleanStr(ip, 80) + '|' + cleanStr(req.get('User-Agent'), 300)).slice(0, 32);
+    const cached = offersCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { network, raw: cached.raw, source: 'ogads-cache' };
+    }
+    try {
+      const raw = await fetchOgadsOffers(req, settings.ogadsApiKey, ip);
+      if (offersCache.size > 500) offersCache.clear();
+      offersCache.set(cacheKey, { expiresAt: Date.now() + OFFERS_CACHE_MS, raw });
+      return { network, raw, source: 'ogads' };
+    } catch (e) {
+      console.error('OGAds offer fetch failed: ' + e.message);
+      return { network, raw: fallback, source: 'fallback' };
+    }
+  }
+  return { network, raw: fallback, source: 'fallback' };
+}
+
+/* ---------------------------------- module -------------------------------- */
+
+module.exports = function mountAds(app, options) {
+  const consoleSecret = String((options && options.consoleSecret) || '');
+  const router = express.Router();
+
+  const firebase = { db: null, auth: null, failed: null };
+
+  function requireFirebase() {
+    if (firebase.db && firebase.auth) return firebase;
+    if (firebase.failed) {
+      throw new AppError(503, 'NOT_CONFIGURED', MSG_NOT_CONFIGURED, {
+        detail: 'FIREBASE_SERVICE_ACCOUNT could not be parsed: ' + firebase.failed.message
+      });
+    }
+    const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+    if (!raw) {
+      throw new AppError(503, 'NOT_CONFIGURED', MSG_NOT_CONFIGURED, {
+        detail: 'Set FIREBASE_SERVICE_ACCOUNT in Railway (the service-account JSON as one line).'
+      });
+    }
+    try {
+      const info = JSON.parse(raw);
+      if (typeof info.private_key === 'string') info.private_key = info.private_key.replace(/\\n/g, '\n');
+      if (!info.project_id || !info.client_email || !info.private_key) {
+        throw new Error('project_id, client_email and private_key are required');
+      }
+      if (!admin.apps.length) {
+        admin.initializeApp({ credential: admin.credential.cert(info), projectId: info.project_id });
+      }
+      firebase.db = admin.firestore();
+      firebase.auth = admin.auth();
+      return firebase;
+    } catch (e) {
+      firebase.failed = e;
+      console.error('FIREBASE_SERVICE_ACCOUNT could not be used: ' + e.message);
+      throw new AppError(503, 'NOT_CONFIGURED', MSG_NOT_CONFIGURED, {
+        detail: 'FIREBASE_SERVICE_ACCOUNT could not be parsed: ' + e.message
+      });
+    }
+  }
+
+  function asyncRoute(handler) {
+    return (req, res, next) => {
+      Promise.resolve(handler(req, res, next)).catch(next);
+    };
+  }
+
+  function sendError(res, err) {
+    if (err instanceof AppError) {
+      const body = { ok: false, error: err.message, code: err.code };
+      if (err.detail) body.detail = err.detail;
+      if (err.retryAt) body.retryAt = iso(err.retryAt);
+      return res.status(err.status).json(body);
+    }
+    console.error('ads route failed:', err && err.stack ? err.stack : err);
+    return res.status(500).json({
+      ok: false,
+      code: 'INTERNAL',
+      error: 'সার্ভারে সমস্যা হয়েছে। একটু পরে আবার চেষ্টা করুন।'
+    });
+  }
+
+  /* ------------------------------- middleware ------------------------------ */
+
+  async function requireUser(req, res, next) {
+    try {
+      const fb = requireFirebase();
+      const header = req.get('Authorization') || '';
+      const match = /^Bearer\s+(.+)$/i.exec(header);
+      if (!match) throw new AppError(401, 'AUTH_REQUIRED', 'আগে Google দিয়ে সাইন ইন করুন।');
+      let decoded;
+      try {
+        decoded = await fb.auth.verifyIdToken(match[1]);
+      } catch (e) {
+        throw new AppError(401, 'AUTH_INVALID', 'সাইন-ইন মেয়াদ শেষ হয়েছে। আবার সাইন ইন করুন।');
+      }
+      req.auth = decoded;
+      next();
+    } catch (e) {
+      next(e);
+    }
+  }
+
+  function requireAdmin(req, res, next) {
+    if (!safeEqual(req.get('X-Console-Secret'), consoleSecret)) {
+      return res.status(401).json({ ok: false, error: 'bad secret', code: 'BAD_SECRET' });
+    }
+    next();
+  }
+
+  // Reads users/{uid} and checks the device hash and fingerprint hash that the
+  // app sends. Both must match the values bound on the server.
+  async function loadBoundUser(req, db) {
+    const uid = req.auth.uid;
+    const deviceId = cleanStr(req.get('X-Device-Id'), 128);
+    const fpHash = cleanStr(req.get('X-Device-Fingerprint'), 128);
+    const ref = db.doc('users/' + uid);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new AppError(409, 'NOT_BOUND', 'এই ফোনটি এখনো যুক্ত হয়নি। আবার সাইন ইন করুন।');
+    }
+    const user = snap.data() || {};
+    if (!deviceId || !fpHash || user.deviceId !== deviceId || user.fingerprintHash !== fpHash) {
+      throw new AppError(403, 'DEVICE_MISMATCH', MSG_DEVICE_LOCKED);
+    }
+    return { uid, ref, user };
+  }
+
+  function ensureNotHeld(user, now) {
+    const holdUntil = toMs(user.holdUntil);
+    if (holdUntil > now) {
+      throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: holdUntil });
+    }
+    const bannedUntil = toMs(user.bannedUntil);
+    if (bannedUntil > now) {
+      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: bannedUntil });
+    }
+  }
+
+  // Blocks a VPN/datacenter IP for 24h, and the account that used it for 24h.
+  // Both are timestamp checks, so the block lifts by itself when the time is over.
+  async function guardIp(db, req, uid, now, user) {
+    const ip = clientIp(req);
+    const ipHash = sha256(ip);
+    const ipRef = db.doc('ip_accounts/' + ipHash);
+    const snap = await ipRef.get();
+    const doc = snap.exists ? snap.data() || {} : {};
+    const blockedUntil = toMs(doc.blockedUntil);
+    if (blockedUntil > now) {
+      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: blockedUntil });
+    }
+    if (user) ensureNotHeld(user, now);
+
+    const lookup = await lookupIp(ip);
+    if (lookup.blocked) {
+      const until = now + VPN_BLOCK_MS;
+      await ipRef.set(
+        {
+          blockedUntil: ts(until),
+          vpnDetectedAt: ts(now),
+          reason: 'vpn_or_datacenter',
+          blockedIpHash: ipHash,
+          updatedAt: ts(now)
+        },
+        { merge: true }
+      );
+      if (uid) {
+        await db.doc('users/' + uid).set(
+          {
+            bannedUntil: ts(until),
+            flags: admin.firestore.FieldValue.arrayUnion('vpn_blocked'),
+            updatedAt: ts(now)
+          },
+          { merge: true }
+        );
+      }
+      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: until });
+    }
+    return { ip, ipHash, ipDoc: doc };
+  }
+
+  async function persistSession(db, userRef, session, now) {
+    await userRef.update({
+      sessionStartAt: ts(session.sessionStartAt),
+      breakUntil: session.breakUntil ? ts(session.breakUntil) : admin.firestore.FieldValue.delete(),
+      updatedAt: ts(now)
+    });
+  }
+
+  async function loadPayouts(db, uid, max) {
+    const snap = await db.collection('payouts').where('uid', '==', uid).limit(25).get();
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+      .sort((a, b) => toMs(b.requestedAt) - toMs(a.requestedAt))
+      .slice(0, max || 5)
+      .map((p) => ({
+        id: p.id,
+        taka: Number(p.taka) || 0,
+        status: cleanStr(p.status, 20),
+        requestedAt: iso(toMs(p.requestedAt)),
+        paidAt: iso(toMs(p.paidAt)),
+        note: cleanStr(p.note, 300)
+      }));
+  }
+
+  /* ----------------------------- POST /api/device/bind ---------------------- */
+
+  router.post(
+    '/api/device/bind',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const uid = req.auth.uid;
+      const now = Date.now();
+      const body = req.body || {};
+
+      if (body.clone === true || body.isClone === true) {
+        throw new AppError(403, 'CLONE_DETECTED', MSG_CLONE);
+      }
+
+      const androidId = cleanStr(body.androidId, 128);
+      if (!/^[A-Za-z0-9:_-]{8,128}$/.test(androidId)) {
+        throw new AppError(400, 'BAD_DEVICE', 'ডিভাইসের আইডি পাওয়া যায়নি। আবার চেষ্টা করুন।');
+      }
+      const fingerprint = readFingerprint(body);
+      const fpHash = fingerprintHash(fingerprint);
+      const deviceId = sha256(androidId);
+      const email = cleanStr(req.auth.email || body.email, 200);
+
+      // This can throw VPN_BLOCKED and write the 24h block before the transaction.
+      const ipInfo = await guardIp(db, req, uid, now, null);
+
+      const lockRef = db.doc('device_locks/' + deviceId);
+      const userRef = db.doc('users/' + uid);
+      const ipRef = db.doc('ip_accounts/' + ipInfo.ipHash);
+
+      const result = await db.runTransaction(async (tx) => {
+        // All reads first (Firestore requirement).
+        const lockSnap = await tx.get(lockRef);
+        const userSnap = await tx.get(userRef);
+        const ipSnap = await tx.get(ipRef);
+
+
+        const lock = lockSnap.exists ? lockSnap.data() || {} : null;
+        const existing = userSnap.exists ? userSnap.data() || {} : null;
+        const ipDoc = ipSnap.exists ? ipSnap.data() || {} : {};
+        const uids = Array.isArray(ipDoc.uids) ? ipDoc.uids.slice() : [];
+        const holds = Array.isArray(ipDoc.holds) ? ipDoc.holds.slice() : [];
+
+        if (existing) {
+          const bannedUntil = toMs(existing.bannedUntil);
+          if (bannedUntil > now) return { deny: 'VPN_BLOCKED', retryAt: bannedUntil };
+          const heldUntil = toMs(existing.holdUntil);
+          if (heldUntil > now) return { deny: 'IP_HOLD', retryAt: heldUntil };
+        }
+
+        // One phone, one Google account, forever. One account, one phone.
+        if (lock && lock.uid !== uid) return { deny: 'DEVICE_LOCKED' };
+        if (existing && existing.deviceId && existing.deviceId !== deviceId) return { deny: 'DEVICE_LOCKED' };
+
+        // Max two accounts per IP. A third account is held for 24 hours, then
+        // released once. More accounts from the same IP get a new 24h hold.
+        let ipPatch = null;
+        let holdUntil = 0;
+        if (!uids.includes(uid)) {
+          if (uids.length < MAX_ACCOUNTS_PER_IP) {
+            uids.push(uid);
+            ipPatch = { uids, holds, updatedAt: ts(now) };
+          } else {
+            const holdIndex = holds.findIndex((h) => h && h.uid === uid);
+            const hold = holdIndex >= 0 ? holds[holdIndex] : null;
+            const existingHoldUntil = hold ? toMs(hold.until) : 0;
+            if (!hold) {
+              holdUntil = now + IP_HOLD_MS;
+              holds.push({ uid, until: ts(holdUntil), createdAt: ts(now) });
+              ipPatch = { uids, holds, updatedAt: ts(now) };
+            } else if (existingHoldUntil > now) {
+              holdUntil = existingHoldUntil;
+            } else {
+              // The 24h hold is over: release it and bind the account.
+              uids.push(uid);
+              holds[holdIndex] = Object.assign({}, hold, { releasedAt: ts(now) });
+              ipPatch = { uids, holds, updatedAt: ts(now) };
+            }
+          }
+        }
+
+        if (holdUntil) {
+          if (ipPatch) tx.set(ipRef, ipPatch, { merge: true });
+          tx.set(
+            userRef,
+            {
+              uid,
+              email: email || (existing && existing.email) || '',
+              holdUntil: ts(holdUntil),
+              createdAt: (existing && existing.createdAt) || ts(now),
+              updatedAt: ts(now)
+            },
+            { merge: true }
+          );
+          return { deny: 'IP_HOLD', retryAt: holdUntil };
+        }
+
+        const session = effectiveSession(existing || {}, now);
+        const ipHistory = existing && Array.isArray(existing.ipHistory) ? existing.ipHistory.slice(-19) : [];
+        if (!ipHistory.includes(ipInfo.ipHash)) ipHistory.push(ipInfo.ipHash);
+
+        const user = Object.assign({}, existing || {}, {
+          uid,
+          email: email || (existing && existing.email) || '',
+          deviceId,
+          fingerprint,
+          fingerprintHash: fpHash,
+          points: existing && Number.isFinite(Number(existing.points)) ? Number(existing.points) : 0,
+          totalPaidTaka: existing && Number.isFinite(Number(existing.totalPaidTaka)) ? Number(existing.totalPaidTaka) : 0,
+          ipHistory,
+          flags: existing && Array.isArray(existing.flags) ? existing.flags : [],
+          bannedUntil: (existing && existing.bannedUntil) || null,
+          breakUntil: session.breakUntil ? ts(session.breakUntil) : null,
+          sessionStartAt: ts(session.sessionStartAt),
+          createdAt: (existing && existing.createdAt) || ts(now),
+          lastSeen: ts(now),
+          updatedAt: ts(now),
+          deviceBoundAt: (existing && existing.deviceBoundAt) || ts(now)
+        });
+        if (existing && existing.holdUntil && toMs(existing.holdUntil) <= now) delete user.holdUntil;
+
+        tx.set(
+          lockRef,
+          {
+            uid,
+            email: user.email,
+            deviceId,
+            fingerprintHash: fpHash,
+            boundAt: (lock && lock.boundAt) || ts(now),
+            updatedAt: ts(now)
+          },
+          { merge: true }
+        );
+        tx.set(userRef, user, { merge: true });
+        if (ipPatch) tx.set(ipRef, ipPatch, { merge: true });
+
+        return { ok: true, user, session };
+      });
+
+      if (result.deny) {
+        if (result.deny === 'DEVICE_LOCKED') {
+          throw new AppError(409, 'DEVICE_LOCKED', MSG_DEVICE_LOCKED);
+        }
+        if (result.deny === 'IP_HOLD') {
+          throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: result.retryAt });
+        }
+        throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: result.retryAt });
+      }
+
+      res.json({
+        ok: true,
+        user: userOut(result.user, uid),
+        session: sessionOut(result.session, now),
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  /* -------------------------- POST /api/session/heartbeat ------------------- */
+
+  router.post(
+    '/api/session/heartbeat',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadBoundUser(req, db);
+      const { uid, ref, user } = bound;
+
+      await guardIp(db, req, uid, now, user);
+      ensureNotHeld(user, now);
+
+      const session = effectiveSession(user, now);
+      if (session.changed) {
+        await persistSession(db, ref, session, now);
+      }
+      await ref.update({ lastSeen: ts(now), updatedAt: ts(now) });
+
+      const body = {
+        ok: true,
+        user: userOut(user, uid),
+        session: sessionOut(session, now),
+        serverNow: iso(now)
+      };
+      if (req.query.payouts === '1') body.payouts = await loadPayouts(db, uid, 5);
+      res.json(body);
+    })
+  );
+
+  /* ------------------------------- GET /api/offers -------------------------- */
+
+  router.get(
+    '/api/offers',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadBoundUser(req, db);
+      const { uid, ref, user } = bound;
+
+      const ipInfo = await guardIp(db, req, uid, now, user);
+      ensureNotHeld(user, now);
+
+      const session = effectiveSession(user, now);
+      if (session.changed) {
+        await persistSession(db, ref, session, now);
+      }
+      await ref.update({ lastSeen: ts(now), updatedAt: ts(now) });
+
+      if (session.state === 'break') {
+        return res.json({
+          ok: true,
+          offers: [],
+          session: sessionOut(session, now),
+          source: 'none',
+          notice: 'বিশ্রামের সময় চলছে। কাউন্টডাউন শেষ হলে অফার আবার আসবে।',
+          serverNow: iso(now)
+        });
+      }
+
+      const settings = await loadSettings(db);
+      const rate = Number(process.env.USD_BDT_RATE) > 0 ? Number(process.env.USD_BDT_RATE) : 120;
+      const { network, raw, source } = await getRawOffers(req, settings, ipInfo.ip);
+      const normalized = normalizeOffers(raw, network);
+
+      // Rotate the order in a stable way per user and per hour. Every offer
+      // link carries the user id (aff_sub4) and a fresh click nonce (aff_sub5).
+      const shift = normalized.length ? (Math.floor(now / 3600000) + parseInt(sha256(uid).slice(0, 6), 16)) % normalized.length : 0;
+      const rotated = normalized.slice(shift).concat(normalized.slice(0, shift));
+
+      const offers = [];
+      for (const offer of rotated) {
+        let url;
+        try {
+          const parsed = new URL(offer.url);
+          parsed.searchParams.set('aff_sub4', uid);
+          parsed.searchParams.set('aff_sub5', crypto.randomBytes(12).toString('hex'));
+          url = parsed.toString();
+        } catch (e) {
+          continue;
+        }
+        const share = offer.payoutUsd > 0 ? usdToShares(offer.payoutUsd, rate).userPoints : 0;
+        offers.push({
+          id: offer.id,
+          network: offer.network,
+          title: offer.title,
+          description: offer.description,
+          image: offer.image,
+          url,
+          estPoints: share,
+          payoutUsd: offer.payoutUsd
+        });
+      }
+
+      res.json({
+        ok: true,
+        offers,
+        session: sessionOut(session, now),
+        source,
+        notice: offers.length ? '' : 'এখন কোনো অফার নেই। একটু পরে আবার দেখুন।',
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  /* ------------------------------ POST /api/cashout ------------------------- */
+
+  router.post(
+    '/api/cashout',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadBoundUser(req, db);
+      const { uid, ref, user } = bound;
+
+      await guardIp(db, req, uid, now, user);
+      ensureNotHeld(user, now);
+
+      const bkashNumber = normalizeBkash(req.body && req.body.bkashNumber);
+      if (!bkashNumber) {
+        throw new AppError(400, 'BAD_BKASH', 'সঠিক bKash নম্বর দিন (যেমন 01XXXXXXXXX)।');
+      }
+
+      const payoutRef = db.collection('payouts').doc();
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) throw new AppError(409, 'NOT_BOUND', 'এই ফোনটি এখনো যুক্ত হয়নি। আবার সাইন ইন করুন।');
+        const fresh = snap.data() || {};
+        const bannedUntil = toMs(fresh.bannedUntil);
+        if (bannedUntil > now) throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: bannedUntil });
+        const holdUntil = toMs(fresh.holdUntil);
+        if (holdUntil > now) throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: holdUntil });
+
+        const points = Math.max(0, Math.floor(Number(fresh.points) || 0));
+        const taka = pointsToTaka(points);
+        if (taka < MIN_CASHOUT_TAKA) {
+          throw new AppError(
+            400,
+            'MIN_CASHOUT',
+            'সর্বনিম্ন ৫০ টাকা (৫০০০ পয়েন্ট) হলে ক্যাশ আউট করা যাবে। আপনার আছে ' + points + ' পয়েন্ট।'
+          );
+        }
+
+        const remaining = points - taka * POINTS_PER_TAKA;
+        tx.update(ref, { points: remaining, updatedAt: ts(now), lastSeen: ts(now) });
+        tx.set(payoutRef, {
+          uid,
+          email: cleanStr(fresh.email, 200),
+          taka,
+          bkashNumber,
+          status: 'requested',
+          requestedAt: ts(now),
+          paidAt: null,
+          note: ''
+        });
+        return { taka, remaining };
+      });
+
+      res.json({
+        ok: true,
+        payout: {
+          id: payoutRef.id,
+          taka: result.taka,
+          bkashNumber,
+          status: 'requested',
+          requestedAt: iso(now)
+        },
+        points: result.remaining,
+        message: 'অনুরোধ জমা হয়েছে: ' + result.taka + ' টাকা। টাকা মাসে একবার bKash-এ পাঠানো হবে।',
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  /* ----------------------------- /postback/:network ------------------------- */
+
+  async function handlePostback(req, res) {
+    const { db } = requireFirebase();
+    const now = Date.now();
+    const network = cleanStr(req.params.network, 30).toLowerCase();
+    const settings = await loadSettings(db);
+
+    if (!settings.networks.includes(network)) {
+      return res.status(404).json({ ok: false, error: 'unknown network', code: 'UNKNOWN_NETWORK' });
+    }
+    if (!settings.postbackSecret) {
+      return res.status(503).json({
+        ok: false,
+        error: 'postback secret is not set (POSTBACK_SECRET or admin page)',
+        code: 'POSTBACK_NOT_CONFIGURED'
+      });
+    }
+
+    const source = Object.assign({}, req.query || {}, req.body || {});
+    const givenSecret = cleanStr(source.secret || req.get('X-Postback-Secret'), 500);
+    if (!safeEqual(givenSecret, settings.postbackSecret)) {
+      return res.status(401).json({ ok: false, error: 'bad postback secret', code: 'BAD_SECRET' });
+    }
+
+    const rawUid = cleanStr(source.user || source.uid || source.aff_sub4, 200);
+    const rawTxn = cleanStr(
+      source.txn || source.transaction_id || source.txid || source.conversion_id || source.aff_sub5 || '',
+      200
+    );
+    const rawPayout = cleanStr(source.payout || source.amount || source.revenue || '', 40);
+    const rawOffer = cleanStr(source.offer || source.offer_id || source.offerId || '', 100);
+    const userIp = cleanStr(source.ip || source.session_ip || clientIp(req), 80);
+    const currency = cleanStr(source.currency || 'USD', 10).toUpperCase();
+
+    // Never credit a conversion with a placeholder macro still in it.
+    if (!rawUid || /[{}]/.test(rawUid)) {
+      return res.status(400).json({ ok: false, error: 'user is missing (check the {aff_sub4} macro)', code: 'BAD_USER' });
+    }
+    if (!rawTxn || /[{}]/.test(rawTxn)) {
+      return res.status(400).json({ ok: false, error: 'txn is missing (check the {aff_sub5} macro)', code: 'BAD_TXN' });
+    }
+    if (currency !== 'USD') {
+      return res.status(400).json({ ok: false, error: 'only USD payout is supported', code: 'BAD_CURRENCY' });
+    }
+    const payoutUsd = Number(rawPayout);
+    if (!Number.isFinite(payoutUsd) || payoutUsd <= 0 || payoutUsd > 1000) {
+      return res.status(400).json({ ok: false, error: 'payout is missing or not valid', code: 'BAD_PAYOUT' });
+    }
+
+    const rate = Number(process.env.USD_BDT_RATE) > 0 ? Number(process.env.USD_BDT_RATE) : 120;
+    const shares = usdToShares(payoutUsd, rate);
+    if (shares.userPoints <= 0) {
+      return res.status(400).json({ ok: false, error: 'payout is too small to credit', code: 'BAD_PAYOUT' });
+    }
+
+    // Idempotency key: network + transaction id. Unsafe characters are hashed.
+    const safeTxn = /^[A-Za-z0-9_.:-]{1,180}$/.test(rawTxn) && rawTxn !== '.' && rawTxn !== '..';
+    const txnKey = network + '_' + (safeTxn ? rawTxn : 'h_' + sha256(rawTxn));
+    const postbackRef = db.doc('postbacks/' + txnKey);
+    const userRef = db.doc('users/' + rawUid);
+    const ledgerRef = db.collection('ledger').doc();
+    const ownerLedgerRef = db.collection('ledger').doc();
+
+    const result = await db.runTransaction(async (tx) => {
+      const postbackSnap = await tx.get(postbackRef);
+      if (postbackSnap.exists) {
+        return { duplicate: true, status: (postbackSnap.data() || {}).status || 'credited' };
+      }
+
+      const userSnap = await tx.get(userRef);
+      if (!userSnap.exists) {
+        tx.set(postbackRef, {
+          network, networkTxnId: rawTxn, uid: rawUid, offerId: rawOffer, payoutUsd, ip: userIp,
+          status: 'rejected', reason: 'user_not_found', createdAt: ts(now), processedAt: ts(now)
+        });
+        return { credited: false, reason: 'user_not_found' };
+      }
+
+      const user = userSnap.data() || {};
+      const session = effectiveSession(user, now);
+
+      const reject = (reason, extra) => {
+        if (session.changed) {
+          tx.update(userRef, {
+            sessionStartAt: ts(session.sessionStartAt),
+            breakUntil: session.breakUntil ? ts(session.breakUntil) : admin.firestore.FieldValue.delete(),
+            updatedAt: ts(now)
+          });
+        }
+        tx.set(postbackRef, Object.assign({
+          network, networkTxnId: rawTxn, uid: rawUid, offerId: rawOffer, payoutUsd, ip: userIp,
+          status: 'rejected', reason, createdAt: ts(now), processedAt: ts(now)
+        }, extra || {}));
+        return { credited: false, reason };
+      };
+
+      if (!user.deviceId) return reject('not_bound');
+      if (toMs(user.bannedUntil) > now) return reject('vpn_blocked');
+      if (toMs(user.holdUntil) > now) return reject('ip_hold');
+      if (session.state === 'break') return reject('break', { breakUntil: ts(session.breakUntil) });
+
+      const currentPoints = Math.max(0, Math.floor(Number(user.points) || 0));
+      const newPoints = currentPoints + shares.userPoints;
+      tx.update(userRef, { points: newPoints, updatedAt: ts(now) });
+
+      const common = {
+        uid: rawUid,
+        deltaPoints: shares.userPoints,
+        source: 'user_share',
+        network,
+        networkTxnId: rawTxn,
+        ip: userIp,
+        createdAt: ts(now),
+        offerId: rawOffer,
+        payoutUsd,
+        taka: shares.userPoints / POINTS_PER_TAKA
+      };
+      tx.set(ledgerRef, common);
+      tx.set(
+        ownerLedgerRef,
+        Object.assign({}, common, { deltaPoints: shares.ownerPoints, source: 'owner_share', taka: shares.ownerPoints / POINTS_PER_TAKA })
+      );
+
+      tx.set(postbackRef, {
+        network,
+        networkTxnId: rawTxn,
+        uid: rawUid,
+        offerId: rawOffer,
+        payoutUsd,
+        ip: userIp,
+        status: 'credited',
+        grossTaka: shares.grossPaise / POINTS_PER_TAKA,
+        userSharePoints: shares.userPoints,
+        ownerSharePoints: shares.ownerPoints,
+        ledgerUser: ledgerRef.id,
+        ledgerOwner: ownerLedgerRef.id,
+        createdAt: ts(now),
+        processedAt: ts(now)
+      });
+
+      return { credited: true, points: shares.userPoints, ownerPoints: shares.ownerPoints, newPoints };
+    });
+
+    if (result.duplicate) {
+      return res.json({ ok: true, duplicate: true, credited: false, status: result.status });
+    }
+    if (!result.credited) {
+      // 200 so the network does not retry a conversion we recorded as rejected.
+      return res.json({ ok: true, duplicate: false, credited: false, status: 'rejected', reason: result.reason });
+    }
+    res.json({
+      ok: true,
+      duplicate: false,
+      credited: true,
+      status: 'credited',
+      points: result.points,
+      ownerPoints: result.ownerPoints,
+      taka: result.points / POINTS_PER_TAKA
+    });
+  }
+
+  router.get('/postback/:network', asyncRoute(handlePostback));
+  router.post('/postback/:network', asyncRoute(handlePostback));
+
+  /* ----------------------------- /admin/ads/* ------------------------------- */
+
+  router.get(
+    '/admin/ads/settings',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const settings = await loadSettings(db);
+      const network = settings.networks[0] || 'ogads';
+      res.json({
+        ok: true,
+        settings: {
+          ogadsApiKey: settings.ogadsApiKey,
+          postbackSecret: settings.postbackSecret,
+          bkashNumber: settings.bkashNumber,
+          networks: settings.networks
+        },
+        sources: settings.sources,
+        postbackUrl: buildPostbackUrl(req, network, settings.postbackSecret || '')
+      });
+    })
+  );
+
+  router.post(
+    '/admin/ads/settings',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const body = req.body || {};
+      const patch = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+
+      if (body.ogadsApiKey !== undefined) patch.ogadsApiKey = cleanStr(body.ogadsApiKey, 500);
+      if (body.postbackSecret !== undefined) patch.postbackSecret = cleanStr(body.postbackSecret, 500);
+      if (body.bkashNumber !== undefined) {
+        const raw = cleanStr(body.bkashNumber, 40);
+        if (raw) {
+          const normalized = normalizeBkash(raw);
+          if (!normalized) {
+            throw new AppError(400, 'BAD_BKASH', 'bKash number must be 11 digits, for example 01712345678.');
+          }
+          patch.bkashNumber = normalized;
+        } else {
+          patch.bkashNumber = '';
+        }
+      }
+      if (body.networks !== undefined) {
+        const networks = parseNetworks(body.networks);
+        if (!networks.length) {
+          throw new AppError(400, 'BAD_NETWORKS', 'Give at least one network, for example: ogads');
+        }
+        patch.networks = networks;
+      }
+      if (patch.postbackSecret !== undefined && patch.postbackSecret && patch.postbackSecret.length < 16) {
+        throw new AppError(400, 'WEAK_SECRET', 'The postback secret must be at least 16 characters. Use 32 random characters.');
+      }
+
+      await db.doc('settings/ads_app').set(patch, { merge: true });
+      const settings = await loadSettings(db);
+      res.json({
+        ok: true,
+        settings: {
+          ogadsApiKey: settings.ogadsApiKey,
+          postbackSecret: settings.postbackSecret,
+          bkashNumber: settings.bkashNumber,
+          networks: settings.networks
+        },
+        sources: settings.sources,
+        postbackUrl: buildPostbackUrl(req, settings.networks[0] || 'ogads', settings.postbackSecret || ''),
+        note: 'Environment variables in Railway win over values saved here.'
+      });
+    })
+  );
+
+  router.get(
+    '/admin/ads/users',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200);
+      let snap;
+      try {
+        snap = await db.collection('users').orderBy('lastSeen', 'desc').limit(limit).get();
+      } catch (e) {
+        snap = await db.collection('users').limit(limit).get();
+      }
+      const now = Date.now();
+      const users = snap.docs
+        .map((doc) => {
+          const u = doc.data() || {};
+          const points = Math.max(0, Number(u.points) || 0);
+          return {
+            uid: doc.id,
+            email: cleanStr(u.email, 200),
+            points,
+            taka: pointsToTaka(points),
+            totalPaidTaka: Number(u.totalPaidTaka) || 0,
+            deviceId: cleanStr(u.deviceId, 128),
+            fingerprint: u.fingerprint || null,
+            lastSeen: iso(toMs(u.lastSeen) || toMs(u.updatedAt)),
+            createdAt: iso(toMs(u.createdAt)),
+            holdUntil: iso(toMs(u.holdUntil)),
+            bannedUntil: iso(toMs(u.bannedUntil)),
+            blocked: toMs(u.bannedUntil) > now || toMs(u.holdUntil) > now
+          };
+        })
+        .sort((a, b) => (Date.parse(b.lastSeen || 0) || 0) - (Date.parse(a.lastSeen || 0) || 0));
+      res.json({ ok: true, users, count: users.length });
+    })
+  );
+
+  router.post(
+    '/admin/ads/users/:uid/reset-device',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const uid = cleanStr(req.params.uid, 128);
+      if (!uid || uid.includes('/')) throw new AppError(400, 'BAD_UID', 'uid is required');
+      const userRef = db.doc('users/' + uid);
+      const now = Date.now();
+
+      const result = await db.runTransaction(async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists) return { missing: true };
+        const user = userSnap.data() || {};
+        const deviceId = cleanStr(user.deviceId, 128);
+        let lockRemoved = false;
+        if (deviceId) {
+          const lockRef = db.doc('device_locks/' + deviceId);
+          const lockSnap = await tx.get(lockRef);
+          const lock = lockSnap.exists ? lockSnap.data() || {} : null;
+          if (lock && lock.uid === uid) {
+            tx.delete(lockRef);
+            lockRemoved = true;
+          }
+        }
+        // Firestore requires all reads before writes; get() above is the last read.
+        tx.update(userRef, {
+          deviceId: admin.firestore.FieldValue.delete(),
+          fingerprint: admin.firestore.FieldValue.delete(),
+          fingerprintHash: admin.firestore.FieldValue.delete(),
+          deviceBoundAt: admin.firestore.FieldValue.delete(),
+          updatedAt: ts(now)
+        });
+        return { missing: false, lockRemoved, deviceId };
+      });
+
+      if (result.missing) throw new AppError(404, 'USER_NOT_FOUND', 'User not found: ' + uid);
+      res.json({ ok: true, uid, lockRemoved: result.lockRemoved, message: 'Device lock reset. The user can bind again.' });
+    })
+  );
+
+  router.get(
+    '/admin/ads/payouts',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const status = cleanStr(req.query.status, 20) || 'requested';
+      let query = db.collection('payouts');
+      if (['requested', 'paid', 'rejected'].includes(status)) query = query.where('status', '==', status);
+      const snap = await query.limit(200).get();
+      const payouts = snap.docs
+        .map((doc) => {
+          const p = doc.data() || {};
+          return {
+            id: doc.id,
+            uid: cleanStr(p.uid, 128),
+            email: cleanStr(p.email, 200),
+            taka: Number(p.taka) || 0,
+            bkashNumber: cleanStr(p.bkashNumber, 40),
+            status: cleanStr(p.status, 20),
+            requestedAt: iso(toMs(p.requestedAt)),
+            paidAt: iso(toMs(p.paidAt)),
+            note: cleanStr(p.note, 300)
+          };
+        })
+        .sort((a, b) => (Date.parse(b.requestedAt || 0) || 0) - (Date.parse(a.requestedAt || 0) || 0));
+      res.json({ ok: true, status, payouts, count: payouts.length });
+    })
+  );
+
+  router.post(
+    '/admin/ads/payouts/:id/status',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const id = cleanStr(req.params.id, 128);
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new AppError(400, 'BAD_PAYOUT_ID', 'payout id is not valid');
+      const nextStatus = cleanStr(req.body && req.body.status, 20).toLowerCase();
+      if (!['paid', 'rejected'].includes(nextStatus)) {
+        throw new AppError(400, 'BAD_STATUS', 'status must be "paid" or "rejected"');
+      }
+      const note = cleanStr(req.body && req.body.note, 300);
+      const now = Date.now();
+      const payoutRef = db.doc('payouts/' + id);
+
+      const result = await db.runTransaction(async (tx) => {
+        const payoutSnap = await tx.get(payoutRef);
+        if (!payoutSnap.exists) return { missing: true };
+        const payout = payoutSnap.data() || {};
+        if (payout.status === 'paid') return { alreadyPaid: true, payout };
+        if (payout.status === 'rejected') return { alreadyRejected: true, payout };
+
+        const userRef = db.doc('users/' + cleanStr(payout.uid, 128));
+        const userSnap = await tx.get(userRef); // last read before writes
+
+        tx.update(payoutRef, {
+          status: nextStatus,
+          paidAt: nextStatus === 'paid' ? ts(now) : null,
+          note,
+          processedAt: ts(now)
+        });
+        if (nextStatus === 'paid' && userSnap.exists) {
+          const user = userSnap.data() || {};
+          tx.update(userRef, {
+            totalPaidTaka: (Number(user.totalPaidTaka) || 0) + (Number(payout.taka) || 0),
+            lastPaidAt: ts(now),
+            updatedAt: ts(now)
+          });
+        }
+        return { ok: true, taka: Number(payout.taka) || 0, uid: payout.uid || '', status: nextStatus };
+      });
+
+      if (result.missing) throw new AppError(404, 'PAYOUT_NOT_FOUND', 'Payout not found: ' + id);
+      if (result.alreadyPaid) return res.json({ ok: true, alreadyPaid: true, status: 'paid' });
+      if (result.alreadyRejected) throw new AppError(409, 'ALREADY_REJECTED', 'This payout is already rejected.');
+      res.json({ ok: true, alreadyPaid: false, status: result.status, taka: result.taka, uid: result.uid });
+    })
+  );
+
+  /* --------------------------- small route 404s ----------------------------- */
+
+  router.use('/api', (req, res) => res.status(404).json({ ok: false, error: 'no such endpoint', code: 'NOT_FOUND' }));
+  router.use('/postback', (req, res) => res.status(404).json({ ok: false, error: 'no such endpoint', code: 'NOT_FOUND' }));
+  router.use('/admin/ads', (req, res) => res.status(404).json({ ok: false, error: 'no such endpoint', code: 'NOT_FOUND' }));
+
+  // eslint-disable-next-line no-unused-vars
+  router.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ ok: false, error: 'body must be JSON', code: 'BAD_JSON' });
+    }
+    return sendError(res, err);
+  });
+
+  app.use(router);
+};

@@ -64,6 +64,7 @@ if (!fs.existsSync(ROOT) || !fs.statSync(ROOT).isDirectory()) {
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1); // Railway / one reverse proxy in front of this server
 app.use(express.json({ limit: '1mb' }));
 
 function secretMatches(given) {
@@ -89,12 +90,21 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', ORIGINS[0]);
   }
   // No header is set for a disallowed origin: the browser then blocks the reply.
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Console-Secret, X-Console-Uid');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, X-Console-Secret, X-Console-Uid, Authorization, X-Device-Id, X-Device-Fingerprint, X-Postback-Secret'
+  );
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Max-Age', '600');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
 });
+
+// k24 rewards app routes: /api/*, /postback/:network and /admin/ads/*.
+// They do their own auth (Firebase ID token, postback secret, Console secret)
+// and are mounted here, before the console route guard below. Existing
+// /exec, /ls, /cat and /rm routes are unchanged.
+require('./ads')(app, { consoleSecret: SECRET });
 
 // /health is the only open endpoint. The site sends the header anyway; it is not needed here.
 app.get('/health', (req, res) => {

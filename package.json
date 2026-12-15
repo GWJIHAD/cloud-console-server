@@ -2,7 +2,7 @@
   "name": "cloud-console-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Back-end for the Cloud Console site: health, exec, ls, cat and rm behind a shared secret.",
+  "description": "Back-end for the Cloud Console site and the k24 rewards app: console routes, app API, postbacks and admin routes.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -11,6 +11,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
-    "express": "^4.21.2"
+    "express": "^4.21.2",
+    "firebase-admin": "^13.0.2"
   }
 }
