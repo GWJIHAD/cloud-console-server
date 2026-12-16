@@ -5,10 +5,11 @@
 //
 // User app routes (Firebase ID token in "Authorization: Bearer <token>"):
 //   POST /api/integrity/nonce     one-time nonce for a Play Integrity request
-//   POST /api/device/bind         bind one Google account to one phone, forever
-//   POST /api/session/heartbeat   server clock: 2h earn, 2h break
+//   POST /api/device/bind         bind a Google account to a phone (max 2 accounts per phone)
+//   POST /api/session/heartbeat   server clock + daily earning allowance (6h per day)
 //   GET  /api/offers              rotated network offers (never in a WebView)
 //   POST /api/cashout             request a manual bKash payout (min 50 taka)
+//   POST /api/logout              leave the app; only when the owner set allowLogout
 //
 // Network postback route:
 //   GET|POST /postback/:networkId per-network secret, idempotent by txn id
@@ -21,8 +22,9 @@
 //   POST /admin/ads/networks/:id  edit network or enable/disable it
 //   POST /admin/ads/networks/:id/delete
 //   POST /admin/ads/claim-owner   set custom claim admin=true (console secret only)
-//   GET  /admin/ads/users
-//   POST /admin/ads/users/:uid/reset-device
+//   GET  /admin/ads/users                      list + search (?q= device code, name, email)
+//   POST /admin/ads/users/:uid/reset-device    remove this user from the device lock
+//   POST /admin/ads/users/:uid/allow-logout    {allow: true|false}
 //   GET  /admin/ads/payouts
 //   POST /admin/ads/payouts/:id/status
 //
@@ -56,8 +58,11 @@ const crypto = require('crypto');
 const express = require('express');
 const admin = require('firebase-admin');
 
-const SESSION_MS = 2 * 60 * 60 * 1000; // 2 hours earning
-const BREAK_MS = 2 * 60 * 60 * 1000; // 2 hours break, then auto-lift
+const DAILY_EARN_MS = 6 * 60 * 60 * 1000; // 6 hours of earning per day, any time
+const ACTIVE_GAP_MS = 20 * 60 * 1000; // gap counted as earning time only when at most 20 min
+const MAX_DEVICE_ACCOUNTS = 2; // a phone can hold at most 2 accounts; a 3rd is refused
+const DEVICE_CODE_LEN = 12;
+const DEVICE_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // A-Z, 2-9; no 0/O, 1/I/L
 const VPN_BLOCK_MS = 24 * 60 * 60 * 1000;
 const IP_HOLD_MS = 24 * 60 * 60 * 1000;
 const NONCE_MS = 5 * 60 * 1000;
@@ -69,7 +74,8 @@ const MAX_NETWORKS = 15;
 const OWNER_UID = String(process.env.OWNER_UID || '').trim() || 'qUZTS31AyqbpGRpiTeAKV7wVLVo1';
 const APP_PACKAGE = String(process.env.APP_PACKAGE_NAME || '').trim() || 'com.k24.rewards';
 const CLOUD_PROJECT_NUMBER = Number(process.env.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER) || 417249442161;
-const MSG_DEVICE_LOCKED = 'এই ফোনে অন্য একাউন্ট চলবে না';
+const MSG_DEVICE_LOCKED = 'এই ফোনে সর্বোচ্চ ২টি একাউন্ট চলবে। নতুন একাউন্ট খোলা যাবে না।';
+const MSG_DEVICE_FULL = 'এই ফোনে ইতিমধ্যে ২টি একাউন্ট আছে। তৃতীয় একাউন্ট খোলা যাবে না।';
 const MSG_CLONE = 'ক্লোন বা ডুয়াল অ্যাপে এই অ্যাপ চলবে না।';
 const MSG_VPN = 'VPN বা ডাটা সেন্টারের নেটওয়ার্ক থেকে অ্যাক্সেস ২৪ ঘণ্টার জন্য বন্ধ আছে।';
 const MSG_IP_HOLD = 'এই ইন্টারনেট থেকে অনেকগুলো একাউন্ট খোলা হয়েছে। ২৪ ঘণ্টা পরে আবার চেষ্টা করুন।';
@@ -291,45 +297,84 @@ function fingerprintHash(fingerprint) {
   return sha256([fingerprint.model, fingerprint.screen, fingerprint.timezone, fingerprint.locale].join('|'));
 }
 
-/* ------------------------------ session clock ----------------------------- */
+/* ---------------------------- daily allowance ----------------------------- */
 
-// Pure function. Given the stored user fields and the server time, it returns
-// the session state. `changed` means the stored fields must be written back.
-function effectiveSession(user, now) {
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000; // Asia/Dhaka is UTC+6 all year
+
+function dhakaDay(now) {
+  return new Date(now + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+// Next midnight in Dhaka, as UTC milliseconds.
+function dayResetAt(now) {
+  const dayStart = Date.parse(dhakaDay(now) + 'T00:00:00.000Z') - DHAKA_OFFSET_MS;
+  return dayStart + DAY_MS;
+}
+
+function newDeviceCode() {
+  let out = '';
+  for (let i = 0; i < DEVICE_CODE_LEN; i += 1) {
+    out += DEVICE_CODE_ALPHABET[crypto.randomInt(0, DEVICE_CODE_ALPHABET.length)];
+  }
+  return out;
+}
+
+// Accepts "abcd efgh jkmn", "abcd-efgh-jkmn" or "ABCDEFGHJKMN".
+function normalizeDeviceCode(raw) {
+  return String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, DEVICE_CODE_LEN);
+}
+
+// device_locks documents written before this phase have a single `uid` field.
+function lockUids(lock) {
+  if (!lock) return [];
+  if (Array.isArray(lock.uids)) {
+    return lock.uids.filter((u) => typeof u === 'string' && u.length > 0);
+  }
+  return typeof lock.uid === 'string' && lock.uid ? [lock.uid] : [];
+}
+
+// Pure function. Daily rule: DAILY_EARN_MS (6 hours) of earning time per
+// Dhaka calendar day, usable at any time; there is no forced break.
+// Time counts while the app is active: `accrue` adds the gap since the last
+// call only when that gap is at most ACTIVE_GAP_MS, so a long absence is not
+// charged, but time spent on an offer in Chrome is charged.
+// `changed` means the stored earn fields must be written back.
+function effectiveSession(user, now, accrue) {
   const data = user || {};
-  let sessionStartAt = toMs(data.sessionStartAt);
-  const storedBreakUntil = toMs(data.breakUntil);
-
-  if (storedBreakUntil && now < storedBreakUntil) {
-    return { state: 'break', remainingMs: storedBreakUntil - now, sessionStartAt: sessionStartAt || 0, breakUntil: storedBreakUntil, changed: false };
+  const today = dhakaDay(now);
+  const storedDay = cleanStr(data.earnDay, 10);
+  const newDay = storedDay !== today;
+  let usedMs = newDay ? 0 : Math.max(0, Math.min(DAILY_EARN_MS, Number(data.earnUsedMs) || 0));
+  const lastAt = newDay ? 0 : toMs(data.earnLastAt);
+  if (accrue && lastAt > 0) {
+    const delta = now - lastAt;
+    if (delta > 0 && delta <= ACTIVE_GAP_MS) {
+      usedMs = Math.min(DAILY_EARN_MS, usedMs + delta);
+    }
   }
-  if (storedBreakUntil && now >= storedBreakUntil) {
-    return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
-  }
-  if (!sessionStartAt) {
-    return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
-  }
-
-  const earnEndsAt = sessionStartAt + SESSION_MS;
-  if (now < earnEndsAt) {
-    return { state: 'earning', remainingMs: earnEndsAt - now, sessionStartAt, breakUntil: 0, changed: false };
-  }
-
-  const breakEndsAt = earnEndsAt + BREAK_MS;
-  if (now < breakEndsAt) {
-    return { state: 'break', remainingMs: breakEndsAt - now, sessionStartAt, breakUntil: breakEndsAt, changed: true };
-  }
-
-  // The user was away longer than the break. Start a fresh earning session.
-  return { state: 'earning', remainingMs: SESSION_MS, sessionStartAt: now, breakUntil: 0, changed: true };
+  const limitReached = usedMs >= DAILY_EARN_MS;
+  const resetsAt = dayResetAt(now);
+  const remainingMs = limitReached ? Math.max(0, resetsAt - now) : DAILY_EARN_MS - usedMs;
+  return {
+    state: limitReached ? 'limit' : 'earning',
+    remainingMs,
+    usedMs,
+    resetsAt,
+    day: today,
+    changed: accrue && (newDay || usedMs !== (Number(data.earnUsedMs) || 0) || lastAt !== now)
+  };
 }
 
 function sessionOut(session, now) {
   return {
     state: session.state,
     remainingSeconds: Math.max(0, Math.ceil(session.remainingMs / 1000)),
-    sessionStartAt: iso(session.sessionStartAt),
-    breakUntil: iso(session.breakUntil),
+    usedSeconds: Math.floor(session.usedMs / 1000),
+    limitSeconds: Math.floor(DAILY_EARN_MS / 1000),
+    sessionStartAt: null,
+    breakUntil: session.state === 'limit' ? iso(session.resetsAt) : null,
+    resetsAt: iso(session.resetsAt),
+    dailyLimit: session.state === 'limit',
     serverNow: iso(now),
     serverNowMs: now
   };
@@ -347,11 +392,14 @@ function userOut(user, uid) {
   const blocked = !!(user && user.earningBlocked === true);
   return {
     uid,
+    name: cleanStr(user && user.name, 80),
     email: cleanStr(user && user.email, 200),
     points,
     taka: pointsToTaka(points),
     totalPaidTaka: Number(user && user.totalPaidTaka) || 0,
     deviceId: cleanStr(user && user.deviceId, 128),
+    deviceCode: cleanStr(user && user.deviceCode, 12),
+    allowLogout: !!(user && user.allowLogout === true),
     holdUntil: iso(toMs(user && user.holdUntil)),
     bannedUntil: iso(toMs(user && user.bannedUntil)),
     earningBlocked: blocked,
@@ -803,8 +851,9 @@ module.exports = function mountAds(app, options) {
 
   async function persistSession(db, userRef, session, now) {
     await userRef.update({
-      sessionStartAt: ts(session.sessionStartAt),
-      breakUntil: session.breakUntil ? ts(session.breakUntil) : admin.firestore.FieldValue.delete(),
+      earnDay: session.day,
+      earnUsedMs: session.usedMs,
+      earnLastAt: ts(now),
       updatedAt: ts(now)
     });
   }
@@ -995,6 +1044,7 @@ module.exports = function mountAds(app, options) {
       const fpHash = fingerprintHash(fingerprint);
       const deviceId = sha256(androidId);
       const email = cleanStr(req.auth.email || body.email, 200);
+      const name = cleanStr((req.auth && req.auth.name) || body.name, 80);
 
       const risk = body.deviceRisk && typeof body.deviceRisk === 'object' ? body.deviceRisk : {};
       const rooted = risk.rooted === true;
@@ -1030,9 +1080,16 @@ module.exports = function mountAds(app, options) {
           if (heldUntil > now) return { deny: 'IP_HOLD', retryAt: heldUntil };
         }
 
-        // One phone, one Google account, forever. One account, one phone.
-        if (lock && lock.uid !== uid) return { deny: 'DEVICE_LOCKED' };
+        // One account, one phone. One phone holds at most MAX_DEVICE_ACCOUNTS
+        // (2) accounts; a third account on the same phone is refused.
+        const existingLockUids = lockUids(lock);
+        if (lock && !existingLockUids.includes(uid) && existingLockUids.length >= MAX_DEVICE_ACCOUNTS) {
+          return { deny: 'DEVICE_LOCKED', deviceFull: true };
+        }
         if (existing && existing.deviceId && existing.deviceId !== deviceId) return { deny: 'DEVICE_LOCKED' };
+        const nextLockUids = existingLockUids.includes(uid) ? existingLockUids : existingLockUids.concat([uid]);
+        // 12-character device code: one code per phone, stable for every account on it.
+        const deviceCode = cleanStr(lock && lock.deviceCode, DEVICE_CODE_LEN) || newDeviceCode();
 
         // Max two accounts per IP. A third account is held for 24 hours, then
         // released once. More accounts from the same IP get a new 24h hold.
@@ -1076,7 +1133,7 @@ module.exports = function mountAds(app, options) {
           return { deny: 'IP_HOLD', retryAt: holdUntil };
         }
 
-        const session = effectiveSession(existing || {}, now);
+        const session = effectiveSession(existing || {}, now, true);
         const ipHistory = existing && Array.isArray(existing.ipHistory) ? existing.ipHistory.slice(-19) : [];
         if (!ipHistory.includes(ipInfo.ipHash)) ipHistory.push(ipInfo.ipHash);
 
@@ -1095,8 +1152,11 @@ module.exports = function mountAds(app, options) {
 
         const user = Object.assign({}, existing || {}, {
           uid,
+          name: name || (existing && existing.name) || '',
           email: email || (existing && existing.email) || '',
           deviceId,
+          deviceCode,
+          allowLogout: !!(existing && existing.allowLogout === true),
           fingerprint,
           fingerprintHash: fpHash,
           points: existing && Number.isFinite(Number(existing.points)) ? Number(existing.points) : 0,
@@ -1108,8 +1168,12 @@ module.exports = function mountAds(app, options) {
           bannedUntil: (existing && existing.bannedUntil) || null,
           // A 24h IP hold that has expired is cleared here (merge:true needs an explicit null).
           holdUntil: null,
-          breakUntil: session.breakUntil ? ts(session.breakUntil) : null,
-          sessionStartAt: ts(session.sessionStartAt),
+          // Daily earning allowance (replaces the old 2h earn / 2h break fields).
+          earnDay: session.day,
+          earnUsedMs: session.usedMs,
+          earnLastAt: ts(now),
+          breakUntil: null,
+          sessionStartAt: null,
           createdAt: (existing && existing.createdAt) || ts(now),
           lastSeen: ts(now),
           updatedAt: ts(now),
@@ -1119,10 +1183,11 @@ module.exports = function mountAds(app, options) {
         tx.set(
           lockRef,
           {
-            uid,
-            email: user.email,
+            uids: nextLockUids,
             deviceId,
+            deviceCode,
             fingerprintHash: fpHash,
+            uid: admin.firestore.FieldValue.delete(),
             boundAt: (lock && lock.boundAt) || ts(now),
             updatedAt: ts(now)
           },
@@ -1136,7 +1201,9 @@ module.exports = function mountAds(app, options) {
 
       if (result.deny) {
         if (result.deny === 'DEVICE_LOCKED') {
-          throw new AppError(409, 'DEVICE_LOCKED', MSG_DEVICE_LOCKED);
+          throw new AppError(409, 'DEVICE_LOCKED', result.deviceFull ? MSG_DEVICE_FULL : MSG_DEVICE_LOCKED, {
+            detail: result.deviceFull ? 'device_account_limit' : 'device_mismatch'
+          });
         }
         if (result.deny === 'IP_HOLD') {
           throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: result.retryAt });
@@ -1167,7 +1234,7 @@ module.exports = function mountAds(app, options) {
       await guardIp(db, req, uid, now, user);
       ensureNotHeld(user, now);
 
-      const session = effectiveSession(user, now);
+      const session = effectiveSession(user, now, true);
       if (session.changed) {
         await persistSession(db, ref, session, now);
       }
@@ -1198,7 +1265,7 @@ module.exports = function mountAds(app, options) {
       const ipInfo = await guardIp(db, req, uid, now, user);
       ensureNotHeld(user, now);
 
-      const session = effectiveSession(user, now);
+      const session = effectiveSession(user, now, true);
       if (session.changed) {
         await persistSession(db, ref, session, now);
       }
@@ -1215,13 +1282,13 @@ module.exports = function mountAds(app, options) {
         });
       }
 
-      if (session.state === 'break') {
+      if (session.state === 'limit') {
         return res.json({
           ok: true,
           offers: [],
           session: sessionOut(session, now),
           source: 'none',
-          notice: 'বিশ্রামের সময় চলছে। কাউন্টডাউন শেষ হলে অফার আবার আসবে।',
+          notice: 'আজকের ৬ ঘণ্টা আয়ের সময় শেষ হয়েছে। কাল আবার অফার আসবে।',
           serverNow: iso(now)
         });
       }
@@ -1346,6 +1413,32 @@ module.exports = function mountAds(app, options) {
     })
   );
 
+  /* ------------------------------ POST /api/logout -------------------------- */
+
+  // Logout is OFF for every user by default. It works only when the owner set
+  // allowLogout = true for this user in the admin app. The account stays bound
+  // to the phone, so the same Google account can sign in again.
+  router.post(
+    '/api/logout',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const uid = req.auth.uid;
+      const now = Date.now();
+      const ref = db.doc('users/' + uid);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        throw new AppError(409, 'NOT_BOUND', 'এই ফোনটি এখনো যুক্ত হয়নি। আবার সাইন ইন করুন।');
+      }
+      const user = snap.data() || {};
+      if (user.allowLogout !== true) {
+        throw new AppError(403, 'LOGOUT_NOT_ALLOWED', 'এই একাউন্টে লগ আউট বন্ধ আছে। অ্যাডমিন অনুমতি দিলে লগ আউট করা যাবে।');
+      }
+      await ref.update({ lastLogoutAt: ts(now), updatedAt: ts(now) });
+      res.json({ ok: true, message: 'লগ আউট হয়েছে। আবার লগ ইন করা যাবে।', serverNow: iso(now) });
+    })
+  );
+
   /* ----------------------------- /postback/:network ------------------------- */
 
   async function handlePostback(req, res) {
@@ -1430,16 +1523,9 @@ module.exports = function mountAds(app, options) {
       }
 
       const user = userSnap.data() || {};
-      const session = effectiveSession(user, now);
+      const session = effectiveSession(user, now, false);
 
       const reject = (reason, extra) => {
-        if (session.changed) {
-          tx.update(userRef, {
-            sessionStartAt: ts(session.sessionStartAt),
-            breakUntil: session.breakUntil ? ts(session.breakUntil) : admin.firestore.FieldValue.delete(),
-            updatedAt: ts(now)
-          });
-        }
         tx.set(postbackRef, Object.assign({
           network, networkTxnId: rawTxn, uid: rawUid, offerId: rawOffer, payoutUsd, ip: userIp,
           status: 'rejected', reason, createdAt: ts(now), processedAt: ts(now)
@@ -1451,7 +1537,7 @@ module.exports = function mountAds(app, options) {
       if (toMs(user.bannedUntil) > now) return reject('vpn_blocked');
       if (toMs(user.holdUntil) > now) return reject('ip_hold');
       if (user.earningBlocked === true) return reject('earning_blocked');
-      if (session.state === 'break') return reject('break', { breakUntil: ts(session.breakUntil) });
+      if (session.state === 'limit') return reject('daily_limit', { resetsAt: ts(session.resetsAt) });
 
       const currentPoints = Math.max(0, Math.floor(Number(user.points) || 0));
       const newPoints = currentPoints + shares.userPoints;
@@ -1749,27 +1835,51 @@ module.exports = function mountAds(app, options) {
     requireAdmin,
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
-      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 200);
-      let snap;
-      try {
-        snap = await db.collection('users').orderBy('lastSeen', 'desc').limit(limit).get();
-      } catch (e) {
-        snap = await db.collection('users').limit(limit).get();
-      }
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
+      const qRaw = cleanStr(req.query.q, 80);
+      const q = qRaw.toLowerCase();
+      const qCode = normalizeDeviceCode(qRaw);
+      const snap = await db.collection('users').limit(limit).get();
       const now = Date.now();
+
+      // Device account count comes from device_locks.uids (max 2 per phone).
+      const deviceIds = Array.from(new Set(
+        snap.docs.map((d) => cleanStr((d.data() || {}).deviceId, 128)).filter(Boolean)
+      ));
+      const lockMap = new Map();
+      if (deviceIds.length) {
+        try {
+          const docs = await db.getAll(...deviceIds.map((id) => db.doc('device_locks/' + id)));
+          for (const d of docs) if (d.exists) lockMap.set(d.id, d.data() || {});
+        } catch (e) {
+          console.error('device_locks read failed: ' + e.message);
+        }
+      }
+
       const users = snap.docs
         .map((doc) => {
           const u = doc.data() || {};
           const points = Math.max(0, Number(u.points) || 0);
           const holdMs = toMs(u.holdUntil);
           const bannedMs = toMs(u.bannedUntil);
+          const deviceId = cleanStr(u.deviceId, 128);
+          const lock = deviceId ? lockMap.get(deviceId) : null;
+          const uids = lockUids(lock);
+          const accountCount = deviceId ? (uids.length || 1) : 0;
+          const deviceCode = cleanStr(u.deviceCode, DEVICE_CODE_LEN) || cleanStr(lock && lock.deviceCode, DEVICE_CODE_LEN);
           return {
             uid: doc.id,
+            name: cleanStr(u.name, 80),
             email: cleanStr(u.email, 200),
             points,
             taka: pointsToTaka(points),
             totalPaidTaka: Number(u.totalPaidTaka) || 0,
-            deviceId: cleanStr(u.deviceId, 128),
+            deviceId,
+            deviceCode,
+            deviceAccountCount: accountCount,
+            deviceAccountLimit: MAX_DEVICE_ACCOUNTS,
+            deviceFull: !!deviceId && accountCount >= MAX_DEVICE_ACCOUNTS,
+            allowLogout: u.allowLogout === true,
             fingerprint: u.fingerprint || null,
             lastSeen: iso(toMs(u.lastSeen) || toMs(u.updatedAt)),
             createdAt: iso(toMs(u.createdAt)),
@@ -1781,8 +1891,16 @@ module.exports = function mountAds(app, options) {
             flags: Array.isArray(u.flags) ? u.flags.slice(0, 20) : []
           };
         })
+        .filter((u) => {
+          if (!q) return true;
+          if (qCode.length >= 4 && u.deviceCode && u.deviceCode === qCode) return true;
+          return u.name.toLowerCase().includes(q) ||
+            u.email.toLowerCase().includes(q) ||
+            u.uid.toLowerCase() === q ||
+            (u.deviceId && u.deviceId.startsWith(q));
+        })
         .sort((a, b) => (Date.parse(b.lastSeen || 0) || 0) - (Date.parse(a.lastSeen || 0) || 0));
-      res.json({ ok: true, users, count: users.length });
+      res.json({ ok: true, users, count: users.length, query: qRaw });
     })
   );
 
@@ -1802,13 +1920,26 @@ module.exports = function mountAds(app, options) {
         const user = userSnap.data() || {};
         const deviceId = cleanStr(user.deviceId, 128);
         let lockRemoved = false;
+        let remainingAccounts = 0;
         if (deviceId) {
           const lockRef = db.doc('device_locks/' + deviceId);
           const lockSnap = await tx.get(lockRef);
           const lock = lockSnap.exists ? lockSnap.data() || {} : null;
-          if (lock && lock.uid === uid) {
-            tx.delete(lockRef);
-            lockRemoved = true;
+          // Only this user leaves the device lock. Another account on the same
+          // phone keeps its slot and the phone keeps its device code.
+          const remaining = lockUids(lock).filter((u) => u !== uid);
+          remainingAccounts = remaining.length;
+          if (lock) {
+            if (remaining.length) {
+              tx.set(
+                lockRef,
+                { uids: remaining, uid: admin.firestore.FieldValue.delete(), updatedAt: ts(now) },
+                { merge: true }
+              );
+            } else {
+              tx.delete(lockRef);
+              lockRemoved = true;
+            }
           }
         }
         // Owner reset also clears an earning block (root/emulator/integrity).
@@ -1817,6 +1948,7 @@ module.exports = function mountAds(app, options) {
         // Firestore requires all reads before writes; get() above is the last read.
         tx.update(userRef, {
           deviceId: admin.firestore.FieldValue.delete(),
+          deviceCode: admin.firestore.FieldValue.delete(),
           fingerprint: admin.firestore.FieldValue.delete(),
           fingerprintHash: admin.firestore.FieldValue.delete(),
           deviceBoundAt: admin.firestore.FieldValue.delete(),
@@ -1825,11 +1957,43 @@ module.exports = function mountAds(app, options) {
           flags,
           updatedAt: ts(now)
         });
-        return { missing: false, lockRemoved, deviceId };
+        return { missing: false, lockRemoved, deviceId, remainingAccounts };
       });
 
       if (result.missing) throw new AppError(404, 'USER_NOT_FOUND', 'User not found: ' + uid);
-      res.json({ ok: true, uid, lockRemoved: result.lockRemoved, message: 'Device lock and earning block reset. The user can bind again.' });
+      res.json({
+        ok: true,
+        uid,
+        lockRemoved: result.lockRemoved,
+        deviceAccountCount: result.remainingAccounts,
+        message: 'Device lock and earning block reset. Accounts left on that phone: ' + result.remainingAccounts + '/' + MAX_DEVICE_ACCOUNTS + '.'
+      });
+    })
+  );
+
+  // Owner-only switch. Default is OFF (no logout in the user app).
+  router.post(
+    '/admin/ads/users/:uid/allow-logout',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const uid = cleanStr(req.params.uid, 128);
+      if (!uid || uid.includes('/')) throw new AppError(400, 'BAD_UID', 'uid is required');
+      const allow = req.body && req.body.allow;
+      if (typeof allow !== 'boolean') throw new AppError(400, 'BAD_ALLOW', 'allow must be true or false.');
+      const now = Date.now();
+      const ref = db.doc('users/' + uid);
+      const snap = await ref.get();
+      if (!snap.exists) throw new AppError(404, 'USER_NOT_FOUND', 'User not found: ' + uid);
+      await ref.update({ allowLogout: allow, allowLogoutAt: ts(now), updatedAt: ts(now) });
+      res.json({
+        ok: true,
+        uid,
+        allowLogout: allow,
+        message: allow
+          ? 'Logout ON: this user can log out and log in again.'
+          : 'Logout OFF: this user cannot log out.'
+      });
     })
   );
 

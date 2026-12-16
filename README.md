@@ -50,12 +50,15 @@ Use separate random values for `CONSOLE_SECRET`, OGAds postback secret and each 
 
 **User app** (Firebase ID token `Authorization: Bearer <token>`, plus `X-Device-Id` and `X-Device-Fingerprint` after bind):
 - `POST /api/integrity/nonce` — one-time nonce + request hash for Play Integrity (5 min TTL, single use, per uid)
-- `POST /api/device/bind` — device lock, IP lock, Play Integrity token, root/emulator flags (`deviceRisk`); returns `earningBlocked`
-- `POST /api/session/heartbeat` — server clock, 2h earn / 2h break, optional `?payouts=1`
-- `GET /api/offers` — rotated network offers, empty when break or `earningBlocked`
+- `POST /api/device/bind` — device lock (max **2** accounts per phone; a 3rd gets `409 DEVICE_LOCKED`), IP lock, Play Integrity token, root/emulator flags (`deviceRisk`), optional `name`; returns `earningBlocked`, `deviceCode` (12 chars) and `allowLogout`
+- `POST /api/session/heartbeat` — server clock, daily earning allowance (6h per Dhaka day, any time), optional `?payouts=1`
+- `GET /api/offers` — rotated network offers, empty when the daily limit is reached (`state: "limit"`) or `earningBlocked`
 - `POST /api/cashout` — manual bKash request (min 50 taka), Play Integrity token required when enforced
+- `POST /api/logout` — checks `users/{uid}.allowLogout`; `403 LOGOUT_NOT_ALLOWED` when off (default), `200` when the owner turned it on
 
-**Postback:** `GET|POST /postback/:networkId` with that network's `secret` + `user`, `txn`, `payout` (optional `offer`, `ip`, `currency=USD`). Unknown network → 404, disabled → 403, wrong/missing secret → 401, unreplaced `{...}` macro or bad payout → 400, break/earning-block/banned → 200 `{credited:false, reason}` (recorded as rejected, idempotent). Only valid postbacks credit points. `user` matches the user's `aff_sub4`, `txn` matches `aff_sub5` (unique per conversion).
+**Daily earning rule:** each user gets `DAILY_EARN_MS` = 6 hours per Asia/Dhaka calendar day (`earnDay`, `earnUsedMs`, `earnLastAt` on `users/{uid}`), usable at any time; there is no forced break. A gap between calls counts as earning time only when it is at most 20 minutes (so time on an offer in Chrome counts, a long absence does not). At the limit the session state is `limit` and `remainingSeconds` counts down to the next Dhaka midnight. On `bind` the old `sessionStartAt`/`breakUntil` fields are cleared.
+
+**Postback:** `GET|POST /postback/:networkId` with that network's `secret` + `user`, `txn`, `payout` (optional `offer`, `ip`, `currency=USD`). Unknown network → 404, disabled → 403, wrong/missing secret → 401, unreplaced `{...}` macro or bad payout → 400, daily-limit/earning-block/banned → 200 `{credited:false, reason}` (recorded as rejected, idempotent). Only valid postbacks credit points. `user` matches the user's `aff_sub4`, `txn` matches `aff_sub5` (unique per conversion).
 
 **Admin** — web page sends `X-Console-Secret`; admin Android app sends **only** a Firebase Bearer token. Token access requires `uid == OWNER_UID` AND claim `admin === true`; anyone else gets `403 ADMIN_NOT_ALLOWED`.
 - `GET /admin/ads/me` — access check (`{via, uid, email}`)
@@ -64,8 +67,9 @@ Use separate random values for `CONSOLE_SECRET`, OGAds postback secret and each 
 - `POST /admin/ads/networks` — add network `{name, apiKey, postbackSecret, enabled}` (name 2–40 chars, key 4+, secret 16+, max 15 networks, unique slug id)
 - `POST /admin/ads/networks/:id` — edit `{name?, apiKey?, postbackSecret?, enabled?}`; blank apiKey/secret keeps the current value
 - `POST /admin/ads/networks/:id/delete` — delete network; the last network cannot be deleted (`LAST_NETWORK`)
-- `GET /admin/ads/users` — users with points, device/fingerprint, lastSeen, hold/ban, `earningBlocked`, `earningBlockedReason`, flags
-- `POST /admin/ads/users/:uid/reset-device` — remove device lock, clear device id/fingerprint and clear `earningBlocked` (root/emulator/Play Integrity flags)
+- `GET /admin/ads/users?q=...&limit=...` — every user (defaults to 500, max 1000): `name`, `email`, `deviceId`, `deviceCode` (12 chars), `deviceAccountCount` / `deviceAccountLimit` (2) / `deviceFull`, `allowLogout`, points/taka, lastSeen, hold/ban, `earningBlocked`, flags. `q` matches the Device ID (spaces/dashes/lowercase ok), name, email, uid or device hash.
+- `POST /admin/ads/users/:uid/reset-device` — removes only this user from `device_locks/{deviceId}.uids`, clears the user's device id, device code, fingerprint and `earningBlocked` (root/emulator/Play Integrity flags). Other accounts on the phone keep their slot; the phone lock is deleted when no account remains.
+- `POST /admin/ads/users/:uid/allow-logout` — body `{"allow": true|false}`; the per-user logout switch (default `false`). Owner only.
 - `GET /admin/ads/payouts?status=requested`
 - `POST /admin/ads/payouts/:id/status` with `{"status":"paid"}` or `{"status":"rejected"}`; marking paid is idempotent and adds to `totalPaidTaka`
 
@@ -76,6 +80,8 @@ Existing routes are unchanged: `GET /health`, `POST /exec`, `GET /ls`, `GET /cat
 **Security notes:** `X-Console-Secret` still unlocks `/exec`, `/ls`, `/cat`, `/rm`; keep it long and out of both APKs. Admin app access is revoked by removing the `admin` custom claim or changing `OWNER_UID`. Points, balances, locks, ledger, payouts, postbacks, IP records, settings/ads_app and integrity nonces are server-only in Firestore rules.
 
 Money rule: 100 points = 1 taka. A postback payout is USD, converted with `USD_BDT_RATE`; half goes to the user as points and half to the owner ledger. `points = floor(payout × rate × 50)`. Points are credited only from a valid, idempotent postback.
+
+**New Firestore fields (all server-only):** `device_locks/{deviceId}` now stores `uids` (max 2), `deviceCode` (12 chars, `A-Z` and `2-9`, no `0/O/1/I/L`) and no longer needs `uid` (legacy `uid` locks are read as a one-account list and cleaned on the next bind). `users/{uid}` adds `name`, `deviceCode`, `allowLogout` (default false), `lastLogoutAt`, `earnDay`, `earnUsedMs`, `earnLastAt`. `firestore.rules` needs no change: these documents were already server-only.
 
 ## 4. Test with curl
 
