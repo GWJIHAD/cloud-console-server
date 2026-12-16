@@ -5,11 +5,16 @@
 //
 // User app routes (Firebase ID token in "Authorization: Bearer <token>"):
 //   POST /api/integrity/nonce     one-time nonce for a Play Integrity request
-//   POST /api/device/bind         bind a Google account to a phone (max 2 accounts per phone)
+//   POST /api/device/who          bound Gmail + device code for this phone (before sign-in)
+//   POST /api/device/bind         bind one Google account to one phone (1 account per phone)
 //   POST /api/session/heartbeat   server clock + daily earning allowance (6h per day)
-//   GET  /api/offers              rotated network offers (never in a WebView)
+//   GET  /api/offers              rotated network offers (opened in the app's own browser)
 //   POST /api/cashout             request a manual bKash payout (min 50 taka)
 //   POST /api/logout              leave the app; only when the owner set allowLogout
+//
+// Network rule: only Bangladeshi networks may use the app. The country lookup is
+// stateless and fail-open: a lookup error never blocks a real user, and no
+// 24-hour IP/VPN ban is written any more. There is no per-IP account limit.
 //
 // Network postback route:
 //   GET|POST /postback/:networkId per-network secret, idempotent by txn id
@@ -45,8 +50,11 @@
 //   PUBLIC_BASE_URL                used to build postback URLs
 //   PLAY_INTEGRITY_REQUIRED        "1" (default) or "0" (skip check for local tests)
 //   PLAY_INTEGRITY_ALLOW_SIDELOAD  "1" accepts UNRECOGNIZED_VERSION/UNEVALUATED app verdicts
-//   IP_LOOKUP_DISABLED=1           optional, skip the VPN/datacenter lookup
-//   IP_API_URL                     optional, default http://ip-api.com/json/
+//   IP_LOOKUP_DISABLED=1           optional, skip the country lookup (local tests)
+//   IP_API_URL                     optional, primary lookup URL, default https://ipwho.is/
+//   IP_COUNTRY_URL                 optional, fallback URL, default https://api.country.is/
+//   IP_LOOKUP_TIMEOUT_MS           optional, default 3000
+//   ALLOWED_COUNTRY                optional, default BD (Bangladesh)
 //
 // Money rule: 100 points = 1 taka (1 point = 1 poisha). A conversion pays
 // payout (USD) x USD_BDT_RATE taka. Half goes to the user as points, half is
@@ -60,13 +68,10 @@ const admin = require('firebase-admin');
 
 const DAILY_EARN_MS = 6 * 60 * 60 * 1000; // 6 hours of earning per day, any time
 const ACTIVE_GAP_MS = 20 * 60 * 1000; // gap counted as earning time only when at most 20 min
-const MAX_DEVICE_ACCOUNTS = 2; // a phone can hold at most 2 accounts; a 3rd is refused
+const MAX_DEVICE_ACCOUNTS = 1; // one phone holds one Gmail account; a second is refused
 const DEVICE_CODE_LEN = 12;
 const DEVICE_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // A-Z, 2-9; no 0/O, 1/I/L
-const VPN_BLOCK_MS = 24 * 60 * 60 * 1000;
-const IP_HOLD_MS = 24 * 60 * 60 * 1000;
 const NONCE_MS = 5 * 60 * 1000;
-const MAX_ACCOUNTS_PER_IP = 2;
 const MIN_CASHOUT_TAKA = 50;
 const POINTS_PER_TAKA = 100;
 const MIN_SECRET_LEN = 16;
@@ -74,11 +79,10 @@ const MAX_NETWORKS = 15;
 const OWNER_UID = String(process.env.OWNER_UID || '').trim() || 'qUZTS31AyqbpGRpiTeAKV7wVLVo1';
 const APP_PACKAGE = String(process.env.APP_PACKAGE_NAME || '').trim() || 'com.k24.rewards';
 const CLOUD_PROJECT_NUMBER = Number(process.env.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER) || 417249442161;
-const MSG_DEVICE_LOCKED = 'এই ফোনে সর্বোচ্চ ২টি একাউন্ট চলবে। নতুন একাউন্ট খোলা যাবে না।';
-const MSG_DEVICE_FULL = 'এই ফোনে ইতিমধ্যে ২টি একাউন্ট আছে। তৃতীয় একাউন্ট খোলা যাবে না।';
+const MSG_DEVICE_LOCKED = 'এই ফোনে শুধু একটি Gmail দিয়ে আইডি খোলা যাবে। নতুন একাউন্ট খোলা যাবে না।';
+const MSG_DEVICE_OTHER_GMAIL = 'এই ফোনে অন্য একটি Gmail দিয়ে আইডি খোলা আছে। ওই একই Gmail দিয়ে লগইন করুন।';
 const MSG_CLONE = 'ক্লোন বা ডুয়াল অ্যাপে এই অ্যাপ চলবে না।';
-const MSG_VPN = 'VPN বা ডাটা সেন্টারের নেটওয়ার্ক থেকে অ্যাক্সেস ২৪ ঘণ্টার জন্য বন্ধ আছে।';
-const MSG_IP_HOLD = 'এই ইন্টারনেট থেকে অনেকগুলো একাউন্ট খোলা হয়েছে। ২৪ ঘণ্টা পরে আবার চেষ্টা করুন।';
+const MSG_FOREIGN = 'এই অ্যাপটি শুধু বাংলাদেশের নেটওয়ার্কে চলে। বিদেশি নেটওয়ার্ক, VPN বা প্রক্সি থেকে ব্যবহার করা যাবে না।';
 const MSG_NOT_CONFIGURED =
   'সার্ভার এখনো সেটআপ হয়নি। (Server not configured: FIREBASE_SERVICE_ACCOUNT is missing.)';
 const MSG_BLOCKED_EARN = 'এই ডিভাইসে আয় বন্ধ আছে। ডিভাইসের নিরাপত্তা যাচাই ব্যর্থ হয়েছে।';
@@ -150,8 +154,18 @@ function parseJsonArrayEnv(name) {
   }
 }
 
+function isIpLike(value) {
+  const v = String(value || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(v)) return v.split('.').every((p) => Number(p) >= 0 && Number(p) <= 255);
+  return /^[0-9a-fA-F:]{2,45}$/.test(v) && v.includes(':');
+}
+
+// Railway puts the real client first in X-Forwarded-For. With trust proxy = 1
+// req.ip can be an edge/proxy address, so prefer the leftmost valid entry.
 function clientIp(req) {
-  let ip = String(req.ip || (req.socket && req.socket.remoteAddress) || '').trim();
+  const xff = String(req.headers && req.headers['x-forwarded-for'] || '');
+  const first = xff.split(',')[0].trim();
+  let ip = isIpLike(first) ? first : String(req.ip || (req.socket && req.socket.remoteAddress) || '').trim();
   if (ip.startsWith('::ffff:')) ip = ip.slice(7);
   return ip;
 }
@@ -213,46 +227,57 @@ function rateLimit(options) {
   };
 }
 
-/* ------------------------------- IP reputation ----------------------------- */
+/* --------------------------- country (Bangladesh only) -------------------- */
 
+// Country lookup only. No proxy/hosting flags are trusted for blocking: free
+// IP databases wrongly flag normal Bangladeshi mobile/CGNAT IPs, which caused
+// real users to be blocked. A VPN or proxy almost always exits outside BD and
+// is caught by the country check. Lookup errors are fail-open (never block).
 const ipLookupCache = new Map();
 const IP_CACHE_MS = 6 * 60 * 60 * 1000;
+const IP_FAIL_CACHE_MS = 5 * 60 * 1000;
+const ALLOWED_COUNTRY = (String(process.env.ALLOWED_COUNTRY || '').trim() || 'BD').toUpperCase();
+
+async function fetchCountry(url) {
+  const timeoutMs = Math.max(500, Number(process.env.IP_LOOKUP_TIMEOUT_MS) || 3000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal, headers: { Accept: 'application/json' } });
+    if (!res.ok) return '';
+    const data = await res.json();
+    if (!data || typeof data !== 'object') return '';
+    if (data.success === false) return '';
+    const code = cleanStr(data.country_code || data.countryCode || data.country, 8).toUpperCase();
+    return /^[A-Z]{2}$/.test(code) ? code : '';
+  } catch (e) {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function lookupIp(ip) {
   if (process.env.IP_LOOKUP_DISABLED === '1' || isPrivateIp(ip)) {
-    return { blocked: false, checked: false };
+    return { blocked: false, checked: false, countryCode: '' };
   }
   const cached = ipLookupCache.get(ip);
   if (cached && cached.expiresAt > Date.now()) return cached.result;
 
-  let result = { blocked: false, checked: false };
-  try {
-    const base = process.env.IP_API_URL || 'http://ip-api.com/json/';
-    const url = base + encodeURIComponent(ip) + '?fields=status,proxy,hosting,country';
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    try {
-      const res = await fetch(url, { signal: controller.signal });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.status === 'success') {
-          result = {
-            blocked: data.proxy === true || data.hosting === true,
-            checked: true,
-            country: cleanStr(data.country, 60)
-          };
-        }
-      }
-    } finally {
-      clearTimeout(timer);
-    }
-  } catch (e) {
-    // Lookup service down: do not block real users. Retry after a short cache.
-    result = { blocked: false, checked: false };
-  }
+  const primary = cleanStr(process.env.IP_API_URL, 300) || 'https://ipwho.is/';
+  const fallback = cleanStr(process.env.IP_COUNTRY_URL, 300) || 'https://api.country.is/';
+  const encoded = encodeURIComponent(ip);
+  let countryCode = await fetchCountry(primary + encoded);
+  if (!countryCode) countryCode = await fetchCountry(fallback + encoded);
 
+  const checked = !!countryCode;
+  const result = {
+    blocked: checked && countryCode !== ALLOWED_COUNTRY,
+    checked,
+    countryCode
+  };
   if (ipLookupCache.size > 2000) ipLookupCache.clear();
-  ipLookupCache.set(ip, { expiresAt: Date.now() + (result.checked ? IP_CACHE_MS : 5 * 60 * 1000), result });
+  ipLookupCache.set(ip, { expiresAt: Date.now() + (checked ? IP_CACHE_MS : IP_FAIL_CACHE_MS), result });
   return result;
 }
 
@@ -796,57 +821,19 @@ module.exports = function mountAds(app, options) {
     return { uid, ref, user };
   }
 
-  function ensureNotHeld(user, now) {
-    const holdUntil = toMs(user.holdUntil);
-    if (holdUntil > now) {
-      throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: holdUntil });
-    }
-    const bannedUntil = toMs(user.bannedUntil);
-    if (bannedUntil > now) {
-      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: bannedUntil });
-    }
-  }
-
-  // Blocks a VPN/datacenter IP for 24h, and the account that used it for 24h.
-  // Both are timestamp checks, so the block lifts by itself when the time is over.
-  async function guardIp(db, req, uid, now, user) {
+  // Bangladesh-only network check. Stateless: nothing is written to Firestore
+  // and no 24-hour ban is set, so a normal Bangladeshi user can never be locked
+  // out by a wrong lookup. Lookup failure = allow.
+  async function guardNetwork(req) {
     const ip = clientIp(req);
     const ipHash = sha256(ip);
-    const ipRef = db.doc('ip_accounts/' + ipHash);
-    const snap = await ipRef.get();
-    const doc = snap.exists ? snap.data() || {} : {};
-    const blockedUntil = toMs(doc.blockedUntil);
-    if (blockedUntil > now) {
-      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: blockedUntil });
-    }
-    if (user) ensureNotHeld(user, now);
-
     const lookup = await lookupIp(ip);
     if (lookup.blocked) {
-      const until = now + VPN_BLOCK_MS;
-      await ipRef.set(
-        {
-          blockedUntil: ts(until),
-          vpnDetectedAt: ts(now),
-          reason: 'vpn_or_datacenter',
-          blockedIpHash: ipHash,
-          updatedAt: ts(now)
-        },
-        { merge: true }
-      );
-      if (uid) {
-        await db.doc('users/' + uid).set(
-          {
-            bannedUntil: ts(until),
-            flags: admin.firestore.FieldValue.arrayUnion('vpn_blocked'),
-            updatedAt: ts(now)
-          },
-          { merge: true }
-        );
-      }
-      throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: until });
+      throw new AppError(403, 'FOREIGN_NETWORK', MSG_FOREIGN, {
+        detail: 'country=' + (lookup.countryCode || 'unknown')
+      });
     }
-    return { ip, ipHash, ipDoc: doc };
+    return { ip, ipHash };
   }
 
   async function persistSession(db, userRef, session, now) {
@@ -1020,6 +1007,43 @@ module.exports = function mountAds(app, options) {
     })
   );
 
+  /* ------------------------------ POST /api/device/who ---------------------- */
+
+  // Called on the sign-in screen before Google sign-in. Returns the Gmail that
+  // is already bound to this phone (device_locks/{sha256(androidId)}) so the
+  // app can sign in with that same Gmail automatically and refuse another one.
+  // No account data is returned for an unbound phone.
+  router.post(
+    '/api/device/who',
+    rateLimit({ scope: 'who', windowMs: 60000, max: 120 }),
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const body = req.body || {};
+      const androidId = cleanStr(body.androidId, 128);
+      if (!/^[A-Za-z0-9:_-]{8,128}$/.test(androidId)) {
+        throw new AppError(400, 'BAD_DEVICE', 'ডিভাইসের আইডি পাওয়া যায়নি। আবার চেষ্টা করুন।');
+      }
+      readFingerprint(body);
+      const deviceId = sha256(androidId);
+      const snap = await db.doc('device_locks/' + deviceId).get();
+      if (!snap.exists) return res.json({ ok: true, bound: false });
+      const lock = snap.data() || {};
+      const uids = lockUids(lock);
+      if (!uids.length) return res.json({ ok: true, bound: false });
+      let email = cleanStr(lock.email, 200);
+      if (!email) {
+        const userSnap = await db.doc('users/' + uids[0]).get();
+        if (userSnap.exists) email = cleanStr((userSnap.data() || {}).email, 200);
+      }
+      res.json({
+        ok: true,
+        bound: true,
+        email,
+        deviceCode: cleanStr(lock.deviceCode, DEVICE_CODE_LEN)
+      });
+    })
+  );
+
   /* ----------------------------- POST /api/device/bind ---------------------- */
 
   router.post(
@@ -1050,8 +1074,8 @@ module.exports = function mountAds(app, options) {
       const rooted = risk.rooted === true;
       const emulator = risk.emulator === true;
 
-      // This can throw VPN_BLOCKED and write the 24h block before the transaction.
-      const ipInfo = await guardIp(db, req, uid, now, null);
+      // Bangladesh-only network check (stateless, fail-open).
+      const ipInfo = await guardNetwork(req);
 
       // Play Integrity check (unless PLAY_INTEGRITY_REQUIRED=0). A bad device
       // verdict blocks earning; it does not stop the user from signing in.
@@ -1059,79 +1083,27 @@ module.exports = function mountAds(app, options) {
 
       const lockRef = db.doc('device_locks/' + deviceId);
       const userRef = db.doc('users/' + uid);
-      const ipRef = db.doc('ip_accounts/' + ipInfo.ipHash);
 
       const result = await db.runTransaction(async (tx) => {
         // All reads first (Firestore requirement).
         const lockSnap = await tx.get(lockRef);
         const userSnap = await tx.get(userRef);
-        const ipSnap = await tx.get(ipRef);
 
         const lock = lockSnap.exists ? lockSnap.data() || {} : null;
         const existing = userSnap.exists ? userSnap.data() || {} : null;
-        const ipDoc = ipSnap.exists ? ipSnap.data() || {} : {};
-        const uids = Array.isArray(ipDoc.uids) ? ipDoc.uids.slice() : [];
-        const holds = Array.isArray(ipDoc.holds) ? ipDoc.holds.slice() : [];
 
-        if (existing) {
-          const bannedUntil = toMs(existing.bannedUntil);
-          if (bannedUntil > now) return { deny: 'VPN_BLOCKED', retryAt: bannedUntil };
-          const heldUntil = toMs(existing.holdUntil);
-          if (heldUntil > now) return { deny: 'IP_HOLD', retryAt: heldUntil };
-        }
-
-        // One account, one phone. One phone holds at most MAX_DEVICE_ACCOUNTS
-        // (2) accounts; a third account on the same phone is refused.
+        // One Gmail per phone, forever. The first Gmail bound to this phone
+        // stays bound: any other Gmail is refused. The same Gmail on the same
+        // phone is always allowed (never banned). Legacy locks with two uids
+        // are accepted for either of those two uids and rewritten to one uid.
         const existingLockUids = lockUids(lock);
-        if (lock && !existingLockUids.includes(uid) && existingLockUids.length >= MAX_DEVICE_ACCOUNTS) {
-          return { deny: 'DEVICE_LOCKED', deviceFull: true };
+        if (lock && existingLockUids.length > 0 && !existingLockUids.includes(uid)) {
+          return { deny: 'DEVICE_LOCKED', otherGmail: true };
         }
         if (existing && existing.deviceId && existing.deviceId !== deviceId) return { deny: 'DEVICE_LOCKED' };
-        const nextLockUids = existingLockUids.includes(uid) ? existingLockUids : existingLockUids.concat([uid]);
-        // 12-character device code: one code per phone, stable for every account on it.
+        const nextLockUids = [uid];
+        // 12-character device code: one code per phone, stable for its Gmail.
         const deviceCode = cleanStr(lock && lock.deviceCode, DEVICE_CODE_LEN) || newDeviceCode();
-
-        // Max two accounts per IP. A third account is held for 24 hours, then
-        // released once. More accounts from the same IP get a new 24h hold.
-        let ipPatch = null;
-        let holdUntil = 0;
-        if (!uids.includes(uid)) {
-          if (uids.length < MAX_ACCOUNTS_PER_IP) {
-            uids.push(uid);
-            ipPatch = { uids, holds, updatedAt: ts(now) };
-          } else {
-            const holdIndex = holds.findIndex((h) => h && h.uid === uid);
-            const hold = holdIndex >= 0 ? holds[holdIndex] : null;
-            const existingHoldUntil = hold ? toMs(hold.until) : 0;
-            if (!hold) {
-              holdUntil = now + IP_HOLD_MS;
-              holds.push({ uid, until: ts(holdUntil), createdAt: ts(now) });
-              ipPatch = { uids, holds, updatedAt: ts(now) };
-            } else if (existingHoldUntil > now) {
-              holdUntil = existingHoldUntil;
-            } else {
-              uids.push(uid);
-              holds[holdIndex] = Object.assign({}, hold, { releasedAt: ts(now) });
-              ipPatch = { uids, holds, updatedAt: ts(now) };
-            }
-          }
-        }
-
-        if (holdUntil) {
-          if (ipPatch) tx.set(ipRef, ipPatch, { merge: true });
-          tx.set(
-            userRef,
-            {
-              uid,
-              email: email || (existing && existing.email) || '',
-              holdUntil: ts(holdUntil),
-              createdAt: (existing && existing.createdAt) || ts(now),
-              updatedAt: ts(now)
-            },
-            { merge: true }
-          );
-          return { deny: 'IP_HOLD', retryAt: holdUntil };
-        }
 
         const session = effectiveSession(existing || {}, now, true);
         const ipHistory = existing && Array.isArray(existing.ipHistory) ? existing.ipHistory.slice(-19) : [];
@@ -1165,8 +1137,8 @@ module.exports = function mountAds(app, options) {
           flags,
           earningBlocked: nowBlocked,
           earningBlockedReason: blockedReason || null,
-          bannedUntil: (existing && existing.bannedUntil) || null,
-          // A 24h IP hold that has expired is cleared here (merge:true needs an explicit null).
+          // Old IP/VPN bans from earlier versions are cleared on bind.
+          bannedUntil: null,
           holdUntil: null,
           // Daily earning allowance (replaces the old 2h earn / 2h break fields).
           earnDay: session.day,
@@ -1184,6 +1156,7 @@ module.exports = function mountAds(app, options) {
           lockRef,
           {
             uids: nextLockUids,
+            email: user.email,
             deviceId,
             deviceCode,
             fingerprintHash: fpHash,
@@ -1194,21 +1167,17 @@ module.exports = function mountAds(app, options) {
           { merge: true }
         );
         tx.set(userRef, user, { merge: true });
-        if (ipPatch) tx.set(ipRef, ipPatch, { merge: true });
 
         return { ok: true, user, session };
       });
 
       if (result.deny) {
         if (result.deny === 'DEVICE_LOCKED') {
-          throw new AppError(409, 'DEVICE_LOCKED', result.deviceFull ? MSG_DEVICE_FULL : MSG_DEVICE_LOCKED, {
-            detail: result.deviceFull ? 'device_account_limit' : 'device_mismatch'
+          throw new AppError(409, 'DEVICE_LOCKED', result.otherGmail ? MSG_DEVICE_OTHER_GMAIL : MSG_DEVICE_LOCKED, {
+            detail: result.otherGmail ? 'device_bound_other_email' : 'device_mismatch'
           });
         }
-        if (result.deny === 'IP_HOLD') {
-          throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: result.retryAt });
-        }
-        throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: result.retryAt });
+        throw new AppError(403, 'FOREIGN_NETWORK', MSG_FOREIGN);
       }
 
       res.json({
@@ -1231,8 +1200,7 @@ module.exports = function mountAds(app, options) {
       const bound = await loadBoundUser(req, db);
       const { uid, ref, user } = bound;
 
-      await guardIp(db, req, uid, now, user);
-      ensureNotHeld(user, now);
+      await guardNetwork(req);
 
       const session = effectiveSession(user, now, true);
       if (session.changed) {
@@ -1262,8 +1230,7 @@ module.exports = function mountAds(app, options) {
       const bound = await loadBoundUser(req, db);
       const { uid, ref, user } = bound;
 
-      const ipInfo = await guardIp(db, req, uid, now, user);
-      ensureNotHeld(user, now);
+      const ipInfo = await guardNetwork(req);
 
       const session = effectiveSession(user, now, true);
       if (session.changed) {
@@ -1350,8 +1317,7 @@ module.exports = function mountAds(app, options) {
       const bound = await loadBoundUser(req, db);
       const { uid, ref, user } = bound;
 
-      await guardIp(db, req, uid, now, user);
-      ensureNotHeld(user, now);
+      await guardNetwork(req);
 
       const bkashNumber = normalizeBkash(req.body && req.body.bkashNumber);
       if (!bkashNumber) {
@@ -1367,11 +1333,6 @@ module.exports = function mountAds(app, options) {
         const snap = await tx.get(ref);
         if (!snap.exists) throw new AppError(409, 'NOT_BOUND', 'এই ফোনটি এখনো যুক্ত হয়নি। আবার সাইন ইন করুন।');
         const fresh = snap.data() || {};
-        const bannedUntil = toMs(fresh.bannedUntil);
-        if (bannedUntil > now) throw new AppError(403, 'VPN_BLOCKED', MSG_VPN, { retryAt: bannedUntil });
-        const holdUntil = toMs(fresh.holdUntil);
-        if (holdUntil > now) throw new AppError(403, 'IP_HOLD', MSG_IP_HOLD, { retryAt: holdUntil });
-
         const points = Math.max(0, Math.floor(Number(fresh.points) || 0));
         const taka = pointsToTaka(points);
         if (taka < MIN_CASHOUT_TAKA) {
@@ -1534,8 +1495,6 @@ module.exports = function mountAds(app, options) {
       };
 
       if (!user.deviceId) return reject('not_bound');
-      if (toMs(user.bannedUntil) > now) return reject('vpn_blocked');
-      if (toMs(user.holdUntil) > now) return reject('ip_hold');
       if (user.earningBlocked === true) return reject('earning_blocked');
       if (session.state === 'limit') return reject('daily_limit', { resetsAt: ts(session.resetsAt) });
 
@@ -1864,8 +1823,8 @@ module.exports = function mountAds(app, options) {
           const bannedMs = toMs(u.bannedUntil);
           const deviceId = cleanStr(u.deviceId, 128);
           const lock = deviceId ? lockMap.get(deviceId) : null;
-          const uids = lockUids(lock);
-          const accountCount = deviceId ? (uids.length || 1) : 0;
+          // One account per phone: a bound user always shows 1/1.
+          const accountCount = deviceId ? 1 : 0;
           const deviceCode = cleanStr(u.deviceCode, DEVICE_CODE_LEN) || cleanStr(lock && lock.deviceCode, DEVICE_CODE_LEN);
           return {
             uid: doc.id,
