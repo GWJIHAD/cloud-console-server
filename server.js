@@ -92,7 +92,7 @@ app.use((req, res, next) => {
   // No header is set for a disallowed origin: the browser then blocks the reply.
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, X-Console-Secret, X-Console-Uid, Authorization, X-Device-Id, X-Device-Fingerprint, X-Postback-Secret'
+    'Content-Type, X-Console-Secret, X-Console-Uid, Authorization, X-Device-Id, X-Device-Fingerprint, X-Postback-Secret, X-Client'
   );
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Max-Age', '600');

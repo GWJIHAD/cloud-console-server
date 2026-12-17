@@ -87,6 +87,22 @@ const MSG_NOT_CONFIGURED =
   'সার্ভার এখনো সেটআপ হয়নি। (Server not configured: FIREBASE_SERVICE_ACCOUNT is missing.)';
 const MSG_BLOCKED_EARN = 'এই ডিভাইসে আয় বন্ধ আছে। ডিভাইসের নিরাপত্তা যাচাই ব্যর্থ হয়েছে।';
 const DAY_MS = 24 * 60 * 60 * 1000;
+const REWARD_DEFAULT_POINTS = 10;
+const REWARD_DEFAULT_SECONDS = 15;
+const REWARD_DEFAULT_DAILY_LIMIT = 20;
+const REWARD_SESSION_MS = 10 * 60 * 1000;
+const LOCKER_SESSION_MS = 30 * 60 * 1000;
+const LOCKER_DEFAULT_SCRIPT_ID = '1924404';
+const LOCKER_DEFAULT_AFF_ID = '2569540';
+const REDEEM_DEFAULT_POINTS = 50;
+const REDEEM_DEFAULT_EXPIRY_DAYS = 7;
+const REDEEM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const DEFAULT_OFFER_STEPS = [
+  'অফার খুলুন',
+  'পেজে যা চায় পুরোটা পূরণ করুন',
+  'সাবমিট শেষ করে অ্যাপে ফিরুন',
+  'কয়েক মিনিটে পয়েন্ট যোগ হবে'
+];
 
 class AppError extends Error {
   constructor(status, code, message, extra) {
@@ -536,8 +552,23 @@ async function loadSettings(db) {
   return {
     bkashNumber: envBkash || storedBkash,
     bkashSource: envBkash ? 'env' : storedBkash ? 'firestore' : 'none',
-    networks
+    networks,
+    rewardedPoints: boundedInt(process.env.REWARD_POINTS, stored.rewardedPoints, REWARD_DEFAULT_POINTS, 1, 1000),
+    rewardedSeconds: boundedInt(process.env.REWARD_AD_SECONDS, stored.rewardedSeconds, REWARD_DEFAULT_SECONDS, 5, 120),
+    rewardedDailyLimit: boundedInt(process.env.REWARD_DAILY_LIMIT, stored.rewardedDailyLimit, REWARD_DEFAULT_DAILY_LIMIT, 1, 100),
+    rewardAdHtml: cleanStr(process.env.REWARD_AD_HTML, 5000) || cleanStr(stored.rewardAdHtml, 5000),
+    lockerScriptId: cleanStr(process.env.CPAGRIP_LOCKER_ID, 30) || cleanStr(stored.lockerScriptId, 30) || LOCKER_DEFAULT_SCRIPT_ID,
+    lockerAffId: cleanStr(process.env.CPAGRIP_AFF_ID, 30) || cleanStr(stored.lockerAffId, 30) || LOCKER_DEFAULT_AFF_ID,
+    redeemPoints: boundedInt(process.env.REDEEM_DEFAULT_POINTS, stored.redeemPoints, REDEEM_DEFAULT_POINTS, 1, 100000),
+    redeemExpiryDays: boundedInt(process.env.REDEEM_EXPIRY_DAYS, stored.redeemExpiryDays, REDEEM_DEFAULT_EXPIRY_DAYS, 1, 365)
   };
+}
+
+function boundedInt(envName, stored, fallback, min, max) {
+  const envRaw = envName ? process.env[envName] : undefined;
+  const raw = envRaw !== undefined && envRaw !== '' ? envRaw : stored;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= min && n <= max ? Math.floor(n) : fallback;
 }
 
 function publicBase(req) {
@@ -573,10 +604,147 @@ function adminState(req, settings) {
   return {
     settings: {
       bkashNumber: settings.bkashNumber,
-      networks
+      networks,
+      rewardedPoints: settings.rewardedPoints,
+      rewardedSeconds: settings.rewardedSeconds,
+      rewardedDailyLimit: settings.rewardedDailyLimit,
+      rewardAdHtml: settings.rewardAdHtml,
+      lockerScriptId: settings.lockerScriptId,
+      lockerAffId: settings.lockerAffId,
+      redeemPoints: settings.redeemPoints,
+      redeemExpiryDays: settings.redeemExpiryDays
     },
     sources: { bkashNumber: settings.bkashSource },
     postbackUrl: networks.length ? networks[0].postbackUrl : ''
+  };
+}
+
+/* --------------------------- offer guide / helper -------------------------- */
+
+function offerSteps(raw, description) {
+  let list = [];
+  if (Array.isArray(raw)) list = raw.map((s) => cleanStr(s, 160)).filter(Boolean);
+  else if (typeof raw === 'string') list = raw.split(/\r?\n|\s*\|\s*/).map((s) => cleanStr(s, 160)).filter(Boolean);
+  if (list.length) return list.slice(0, 10);
+  const desc = cleanStr(description, 160);
+  if (desc) return ['অফার খুলুন', desc, 'সাবমিট শেষ করে অ্যাপে ফিরুন', 'কয়েক মিনিটে পয়েন্ট যোগ হবে'];
+  return DEFAULT_OFFER_STEPS.slice();
+}
+
+/* ------------------------- redeem code / share links ----------------------- */
+
+function newRedeemCode() {
+  const part = () => {
+    let s = '';
+    for (let i = 0; i < 4; i += 1) s += REDEEM_CODE_ALPHABET[crypto.randomInt(0, REDEEM_CODE_ALPHABET.length)];
+    return s;
+  };
+  return 'K24-' + part() + '-' + part();
+}
+
+// Accepts "k24 abcd efgh", "K24-ABCD-EFGH", "ABCDEFGH" -> "K24-ABCD-EFGH".
+function cleanRedeemCode(raw) {
+  const c = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (c.length === 11 && c.startsWith('K24')) return 'K24-' + c.slice(3, 7) + '-' + c.slice(7, 11);
+  if (c.length === 8) return 'K24-' + c.slice(0, 4) + '-' + c.slice(4, 8);
+  return '';
+}
+
+function shortLinkFor(code) {
+  const base = cleanStr(process.env.SHORT_LINK_BASE, 200).replace(/\/+$/, '') || 'https://cscodex1.freebuff.app/r';
+  return base + '/' + encodeURIComponent(code);
+}
+
+async function issueRedeemCode(db, user, uid, source, ref, settings) {
+  if (!db || !user || !user.deviceId || !user.deviceCode) return null;
+  const now = Date.now();
+  const points = Math.max(1, Math.floor(Number(settings && settings.redeemPoints) || REDEEM_DEFAULT_POINTS));
+  const days = Math.max(1, Math.floor(Number(settings && settings.redeemExpiryDays) || REDEEM_DEFAULT_EXPIRY_DAYS));
+  let code = '';
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const candidate = newRedeemCode();
+    const snap = await db.doc('redeem_codes/' + candidate).get();
+    if (!snap.exists) {
+      code = candidate;
+      break;
+    }
+  }
+  if (!code) return null;
+  const expiresAt = now + days * DAY_MS;
+  await db.doc('redeem_codes/' + code).set({
+    code,
+    uid,
+    email: cleanStr(user.email, 200),
+    deviceId: cleanStr(user.deviceId, 128),
+    deviceCode: cleanStr(user.deviceCode, DEVICE_CODE_LEN),
+    points,
+    source: cleanStr(source, 20),
+    ref: cleanStr(ref, 200),
+    status: 'active',
+    shown: false,
+    createdAt: ts(now),
+    expiresAt: ts(expiresAt),
+    redeemedAt: null,
+    redeemedBy: null
+  });
+  await db.doc('users/' + uid).update({
+    pendingRedeemCodes: admin.firestore.FieldValue.arrayUnion(code),
+    updatedAt: ts(now)
+  });
+  return { code, points, expiresAt: iso(expiresAt), status: 'active', shareUrl: shortLinkFor(code) };
+}
+
+async function unlockLockerSession(db, sessionId, source, now) {
+  const ref = db.doc('locker_sessions/' + sessionId);
+  const snap = await ref.get();
+  if (!snap.exists) return null;
+  const data = snap.data() || {};
+  if (data.status === 'unlocked') return data;
+  if (toMs(data.expiresAt) && toMs(data.expiresAt) < now) return Object.assign({}, data, { status: 'expired' });
+  const userSnap = await db.doc('users/' + data.uid).get();
+  const user = userSnap.exists ? userSnap.data() || {} : null;
+  const settings = await loadSettings(db);
+  let redeem = null;
+  if (user) {
+    try {
+      redeem = await issueRedeemCode(db, user, data.uid, 'link', sessionId, settings);
+    } catch (e) {
+      console.error('locker redeem code issue failed: ' + e.message);
+    }
+  }
+  const patch = {
+    status: 'unlocked',
+    unlockedAt: ts(now),
+    unlockedBy: cleanStr(source, 30),
+    redeemCode: redeem ? redeem.code : (data.redeemCode || null)
+  };
+  await ref.update(patch);
+  return Object.assign({}, data, patch);
+}
+
+function defaultRewardAdHtml() {
+  // Monetag Multitag (existing zone 324709). The owner can replace it with any
+  // working rewarded / vignette tag from Ads App settings or REWARD_AD_HTML.
+  return '<div id="k24-ad-slot" style="min-height:180px"></div>\n' +
+    '<script src="https://libtl.com/sdk.js" data-zone="324709" data-sdk="show_324709"></script>';
+}
+
+function redeemCodeOut(doc) {
+  const d = doc || {};
+  return {
+    code: cleanStr(d.code, 30),
+    uid: cleanStr(d.uid, 128),
+    email: cleanStr(d.email, 200),
+    deviceCode: cleanStr(d.deviceCode, DEVICE_CODE_LEN),
+    points: Math.max(0, Math.floor(Number(d.points) || 0)),
+    taka: Math.floor(Math.max(0, Math.floor(Number(d.points) || 0)) / POINTS_PER_TAKA),
+    source: cleanStr(d.source, 20),
+    status: cleanStr(d.status, 20) || 'active',
+    createdAt: iso(toMs(d.createdAt)),
+    expiresAt: iso(toMs(d.expiresAt)),
+    redeemedAt: iso(toMs(d.redeemedAt)),
+    redeemedBy: cleanStr(d.redeemedBy, 128),
+    shareUrl: shortLinkFor(cleanStr(d.code, 30))
   };
 }
 
@@ -604,6 +772,7 @@ function normalizeOffers(raw, network) {
       network,
       title,
       description,
+      steps: offerSteps(item.steps || item.guide || item.how_to, description),
       image: /^https:\/\//i.test(image) ? image : '',
       url,
       payoutUsd: Number.isFinite(payoutUsd) && payoutUsd > 0 ? payoutUsd : 0
@@ -819,6 +988,43 @@ module.exports = function mountAds(app, options) {
       throw new AppError(403, 'DEVICE_MISMATCH', MSG_DEVICE_LOCKED);
     }
     return { uid, ref, user };
+  }
+
+  // Account lookup for app and website. App requests carry X-Device-Id and
+  // X-Device-Fingerprint and must match the bound phone. Website requests
+  // (X-Client: web, no device headers) are allowed only for an account that is
+  // already bound to a phone in the app. Device binding rules stay the same.
+  async function loadAccount(req, db) {
+    const isWeb = cleanStr(req.get('X-Client'), 20).toLowerCase() === 'web' && !req.get('X-Device-Id');
+    if (!isWeb) return loadBoundUser(req, db);
+    const uid = req.auth.uid;
+    const ref = db.doc('users/' + uid);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new AppError(409, 'WEB_NEED_APP', 'আগে CS EARNING HUB অ্যাপে একবার সাইন ইন করুন। তারপর একই একাউন্ট দিয়ে ওয়েবসাইটে ঢুকুন।');
+    }
+    const user = snap.data() || {};
+    if (!user.deviceId) {
+      throw new AppError(409, 'WEB_NEED_APP', 'আগে CS EARNING HUB অ্যাপে একবার সাইন ইন করুন। তারপর একই একাউন্ট দিয়ে ওয়েবসাইটে ঢুকুন।');
+    }
+    return { uid, ref, user, web: true };
+  }
+
+  async function takePendingRedeemCodes(db, uid, user) {
+    const pending = Array.isArray(user && user.pendingRedeemCodes) ? user.pendingRedeemCodes.slice(-10) : [];
+    if (!pending.length) return [];
+    const out = [];
+    for (const code of pending) {
+      if (!cleanRedeemCode(code)) continue;
+      const snap = await db.doc('redeem_codes/' + code).get();
+      if (snap.exists) out.push(redeemCodeOut(Object.assign({}, snap.data() || {}, { code: snap.id })));
+    }
+    try {
+      await db.doc('users/' + uid).update({ pendingRedeemCodes: [] });
+    } catch (e) {
+      console.error('pendingRedeemCodes clear failed: ' + e.message);
+    }
+    return out;
   }
 
   // Bangladesh-only network check. Stateless: nothing is written to Firestore
@@ -1197,7 +1403,7 @@ module.exports = function mountAds(app, options) {
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
       const now = Date.now();
-      const bound = await loadBoundUser(req, db);
+      const bound = await loadAccount(req, db);
       const { uid, ref, user } = bound;
 
       await guardNetwork(req);
@@ -1212,7 +1418,8 @@ module.exports = function mountAds(app, options) {
         ok: true,
         user: userOut(user, uid),
         session: sessionOut(session, now),
-        serverNow: iso(now)
+        serverNow: iso(now),
+        codes: await takePendingRedeemCodes(db, uid, user)
       };
       if (req.query.payouts === '1') body.payouts = await loadPayouts(db, uid, 5);
       res.json(body);
@@ -1227,7 +1434,7 @@ module.exports = function mountAds(app, options) {
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
       const now = Date.now();
-      const bound = await loadBoundUser(req, db);
+      const bound = await loadAccount(req, db);
       const { uid, ref, user } = bound;
 
       const ipInfo = await guardNetwork(req);
@@ -1236,7 +1443,12 @@ module.exports = function mountAds(app, options) {
       if (session.changed) {
         await persistSession(db, ref, session, now);
       }
-      await ref.update({ lastSeen: ts(now), updatedAt: ts(now) });
+      // Remember when the user last received offer links during an earning
+      // session, so a late postback is still paid after the limit/break.
+      const clickPatch = session.state === 'earning'
+        ? { lastOfferAt: ts(now), lastOfferUsedMs: session.usedMs }
+        : {};
+      await ref.update(Object.assign({ lastSeen: ts(now), updatedAt: ts(now) }, clickPatch));
 
       if (user.earningBlocked === true) {
         return res.json({
@@ -1287,10 +1499,10 @@ module.exports = function mountAds(app, options) {
           network: offer.network,
           title: offer.title,
           description: offer.description,
+          steps: offer.steps,
           image: offer.image,
           url,
-          estPoints: share,
-          payoutUsd: offer.payoutUsd
+          estPoints: share
         });
       }
 
@@ -1314,7 +1526,7 @@ module.exports = function mountAds(app, options) {
     asyncRoute(async (req, res) => {
       const { db } = requireFirebase();
       const now = Date.now();
-      const bound = await loadBoundUser(req, db);
+      const bound = await loadAccount(req, db);
       const { uid, ref, user } = bound;
 
       await guardNetwork(req);
@@ -1400,6 +1612,479 @@ module.exports = function mountAds(app, options) {
     })
   );
 
+  /* ---------------------- rewarded video ads (server credited) -------------- */
+
+  function escHtml(value) {
+    return String(value === undefined || value === null ? '' : value).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  function rewardedPageHtml(ad, settings) {
+    const seconds = Math.max(5, Number(ad.durationSec) || REWARD_DEFAULT_SECONDS);
+    const adHtml = cleanStr(settings.rewardAdHtml, 5000) || defaultRewardAdHtml();
+    const points = Math.max(0, Number(ad.points) || 0);
+    const sid = escHtml(ad.sid);
+    const token = escHtml(ad.token);
+    return '<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1"><title>ভিডিও অ্যাড</title>' +
+      '<style>body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f6f8fc;color:#16233f;text-align:center}' +
+      '.wrap{padding:18px}.navy{color:#14295c}.timer{font-size:44px;font-weight:800;color:#14295c;margin:6px 0}' +
+      '.note{font-size:14px;color:#4b5a75;line-height:1.5}.card{background:#fff;border:1px solid #e6ebf3;border-radius:18px;padding:14px;margin-top:12px}' +
+      '.ok{color:#1f6b52;font-weight:700}.pill{display:inline-block;background:#eaf0fb;color:#14295c;border-radius:999px;padding:5px 12px;font-size:13px;font-weight:700}</style></head><body>' +
+      '<div class="wrap"><div class="pill">নিরাপদ https · ভিডিও অ্যাড</div>' +
+      '<div class="timer" id="timer">' + seconds + '</div>' +
+      '<div class="note">' + seconds + ' সেকেন্ডের ভিডিও — শেষ পর্যন্ত দেখুন। শেষ হলে সার্ভার পয়েন্ট যোগ করবে।</div>' +
+      '<div class="card" id="ad-slot">' + adHtml + '</div>' +
+      '<div class="note" id="msg" style="margin-top:12px">ভিডিও চলছে… শেষ না হলে পয়েন্ট যোগ হবে না।</div>' +
+      '<div class="note">পুরস্কার: +' + points + ' পয়েন্ট (সার্ভার যাচাইয়ের পর)</div></div>' +
+      '<script>(function(){var left=' + seconds + ',sent=false,started=Date.now();' +
+      'var t=document.getElementById("timer"),m=document.getElementById("msg");' +
+      'function tick(){var el=Math.floor((Date.now()-started)/1000);var rem=Math.max(0,' + seconds + '-el);t.textContent=String(rem);' +
+      'if(rem<=0&&!sent){sent=true;m.textContent="যাচাই হচ্ছে…";' +
+      'fetch("/api/ads/rewarded/callback",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({sid:"' + sid + '",token:"' + token + '"})})' +
+      '.then(function(r){return r.json()}).then(function(j){if(j&&j.credited){m.className="ok";m.textContent="পয়েন্ট যোগ হয়েছে! +"+j.points+" পয়েন্ট";}else if(j&&j.duplicate){m.className="ok";m.textContent="পয়েন্ট আগেই যোগ হয়েছে।";}else{m.textContent=(j&&j.error)||"পয়েন্ট যোগ করা যায়নি।";}})' +
+      '.catch(function(){m.textContent="সার্ভারের সাথে যোগাযোগ করা যাচ্ছে না।";sent=false;});}}' +
+      'tick();setInterval(tick,500);})();</script></body></html>';
+  }
+
+  function lockerPageHtml(locker, settings) {
+    const sid = escHtml(locker.sid);
+    const token = escHtml(locker.token);
+    const link = escHtml(locker.link);
+    const scriptId = encodeURIComponent(settings.lockerScriptId || LOCKER_DEFAULT_SCRIPT_ID);
+    return '<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8">' +
+      '<meta name="viewport" content="width=device-width, initial-scale=1"><title>লিংক আনলক</title>' +
+      '<style>body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f6f8fc;color:#16233f;text-align:center}' +
+      '.wrap{padding:16px}.card{background:#fff;border:1px solid #e6ebf3;border-radius:16px;padding:14px;margin-top:10px}' +
+      '.pill{display:inline-block;background:#eaf0fb;color:#14295c;border-radius:999px;padding:5px 12px;font-size:13px;font-weight:700}' +
+      '.link{word-break:break-all;color:#14295c;font-weight:700}.note{font-size:13px;color:#4b5a75;line-height:1.5;margin-top:8px}.ok{color:#1f6b52;font-weight:700}</style></head><body>' +
+      '<div class="wrap"><div class="pill">নিরাপদ https ✓</div>' +
+      '<div class="card"><div class="link">' + link + '</div>' +
+      '<div class="note">নিচের যেকোনো একটি শেষ করলে লিংক আনলক হবে ও রিডিম কোড তৈরি হবে।</div></div>' +
+      '<div class="card"><div class="note">অফার শেষ করলে সার্ভার নিজে যাচাই করে আনলক করবে।</div>' +
+      '<div id="locker-slot" style="min-height:80px;margin-top:8px"></div></div>' +
+      '<div class="card"><div class="note" id="msg">অফার লোড হচ্ছে… অথবা অ্যাপের উপরের বাটনে চাপ দিয়ে ১৫ সেকেন্ডের ভিডিও দেখুন।</div></div></div>' +
+      '<script type="text/javascript" src="https://getafilenow.com/script_include.php?id=' + scriptId + '"></script>' +
+      '<script>(function(){var done=false;function poll(){fetch("/api/locker/status?sid=' + sid + '&token=' + token + '")' +
+      '.then(function(r){return r.json()}).then(function(j){if(j&&j.status==="unlocked"){done=true;var m=document.getElementById("msg");m.className="ok";m.innerHTML="লিংক আনলক হয়েছে!"+(j.redeemCode?("<br>রিডিম কোড: <b>"+j.redeemCode+"</b>"):"");}})' +
+      '.catch(function(){});if(!done)setTimeout(poll,3000);}setTimeout(poll,3000);})();</script></body></html>';
+  }
+
+  router.post(
+    '/api/rewarded/start',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadAccount(req, db);
+      const { uid, ref, user } = bound;
+      await guardNetwork(req);
+      if (user.earningBlocked === true) {
+        throw new AppError(403, 'EARNING_BLOCKED', userOut(user, uid).earningBlockedMessage || MSG_BLOCKED_EARN);
+      }
+      const settings = await loadSettings(db);
+      const today = dhakaDay(now);
+      const usedToday = cleanStr(user.rewardDay, 10) === today ? (Number(user.rewardCount) || 0) : 0;
+      if (usedToday >= settings.rewardedDailyLimit) {
+        throw new AppError(429, 'REWARD_LIMIT', 'আজকের ভিডিও অ্যাডের সীমা শেষ হয়েছে। কাল আবার দেখুন।', { retryAt: dayResetAt(now) });
+      }
+      const body = req.body || {};
+      let lockerRef = null;
+      let lockerSessionId = '';
+      const rawLocker = cleanStr(body.lockerSessionId, 64);
+      if (rawLocker) {
+        if (!/^[A-Za-z0-9_-]{8,64}$/.test(rawLocker)) throw new AppError(400, 'BAD_LOCKER', 'লিংক সেশন সঠিক নয়।');
+        lockerRef = db.doc('locker_sessions/' + rawLocker);
+        const lockerSnap = await lockerRef.get();
+        if (!lockerSnap.exists) throw new AppError(404, 'LOCKER_NOT_FOUND', 'লিংক সেশন পাওয়া যায়নি। আবার চেষ্টা করুন।');
+        const locker = lockerSnap.data() || {};
+        if (locker.uid !== uid) throw new AppError(403, 'LOCKER_FORBIDDEN', 'এই লিংক সেশন আপনার নয়।');
+        if (locker.status !== 'locked' || toMs(locker.expiresAt) <= now) {
+          throw new AppError(409, 'LOCKER_EXPIRED', 'লিংক সেশনের সময় শেষ। আবার লিংক দিন।');
+        }
+        lockerSessionId = rawLocker;
+      }
+      const adRef = db.collection('rewarded_ads').doc();
+      const token = crypto.randomBytes(24).toString('hex');
+      const sid = adRef.id;
+      const ad = {
+        sid, uid, deviceId: cleanStr(user.deviceId, 128), token, status: 'pending',
+        durationSec: settings.rewardedSeconds, points: settings.rewardedPoints,
+        purpose: lockerSessionId ? 'locker' : 'reward', lockerSessionId: lockerSessionId || null,
+        createdAt: ts(now), expiresAt: ts(now + REWARD_SESSION_MS), creditedAt: null
+      };
+      await adRef.set(ad);
+      res.json({
+        ok: true,
+        sessionId: sid,
+        token,
+        durationSec: settings.rewardedSeconds,
+        points: settings.rewardedPoints,
+        purpose: ad.purpose,
+        pageUrl: publicBase(req) + '/ads/rewarded.html?sid=' + encodeURIComponent(sid) + '&token=' + encodeURIComponent(token),
+        note: 'ভিডিও শেষ হলে সার্ভার যাচাই করে পয়েন্ট যোগ করবে।',
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  router.get(
+    '/api/rewarded/status',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const sid = cleanStr(req.query.sid, 64);
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) throw new AppError(400, 'BAD_SESSION', 'সেশন সঠিক নয়।');
+      const adSnap = await db.doc('rewarded_ads/' + sid).get();
+      if (!adSnap.exists) throw new AppError(404, 'NOT_FOUND', 'সেশন পাওয়া যায়নি।');
+      const ad = adSnap.data() || {};
+      if (ad.uid !== req.auth.uid) throw new AppError(403, 'FORBIDDEN', 'এই সেশন আপনার নয়।');
+      const userSnap = await db.doc('users/' + req.auth.uid).get();
+      const user = userSnap.exists ? userSnap.data() || {} : {};
+      let status = cleanStr(ad.status, 20) || 'pending';
+      const now = Date.now();
+      if (status === 'pending' && toMs(ad.expiresAt) <= now) status = 'expired';
+      let redeemCode = null;
+      if (ad.lockerSessionId) {
+        const lockSnap = await db.doc('locker_sessions/' + ad.lockerSessionId).get();
+        if (lockSnap.exists) redeemCode = cleanStr((lockSnap.data() || {}).redeemCode, 30) || null;
+      }
+      res.json({
+        ok: true,
+        sessionId: sid,
+        status,
+        points: status === 'credited' ? (Number(ad.points) || 0) : 0,
+        userPoints: Math.max(0, Number(user.points) || 0),
+        taka: Math.floor(Math.max(0, Number(user.points) || 0) / POINTS_PER_TAKA),
+        redeemCode,
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  // The rewarded-ad callback. This is the ONLY place rewarded video points are
+  // added. The app timer never credits. New fired only after the ad session's
+  // minimum duration on the server clock and only once per session.
+  router.get('/api/ads/rewarded/callback', asyncRoute(async (req, res) => {
+    const q = Object.assign({}, req.query || {}, req.body || {});
+    return res.json(await handleRewardedCallback(q));
+  }));
+  router.post('/api/ads/rewarded/callback', asyncRoute(async (req, res) => {
+    const q = Object.assign({}, req.query || {}, req.body || {});
+    return res.json(await handleRewardedCallback(q));
+  }));
+
+  async function handleRewardedCallback(source) {
+    const { db } = requireFirebase();
+    const now = Date.now();
+    const sid = cleanStr(source.sid, 64);
+    const token = cleanStr(source.token, 200);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) throw new AppError(400, 'BAD_SESSION', 'সেশন সঠিক নয়।');
+    const adRef = db.doc('rewarded_ads/' + sid);
+    const adSnap = await adRef.get();
+    if (!adSnap.exists) throw new AppError(404, 'NOT_FOUND', 'সেশন পাওয়া যায়নি।');
+    const ad = adSnap.data() || {};
+    const providerSecret = cleanStr(process.env.REWARDED_CALLBACK_SECRET, 200);
+    const tokenOk = safeEqual(token, ad.token || '') || (providerSecret && safeEqual(token, providerSecret));
+    if (!tokenOk) throw new AppError(403, 'BAD_TOKEN', 'কলব্যাক যাচাই ব্যর্থ হয়েছে।');
+    if (ad.status === 'credited') {
+      return { ok: true, duplicate: true, credited: false, status: 'credited', points: Number(ad.points) || 0 };
+    }
+    if (ad.status !== 'pending') throw new AppError(409, 'NOT_PENDING', 'এই সেশন আর সক্রিয় নেই।');
+    if (toMs(ad.expiresAt) <= now) {
+      await adRef.update({ status: 'expired', expiredAt: ts(now) });
+      throw new AppError(410, 'EXPIRED', 'সেশনের সময় শেষ হয়েছে। আবার ভিডিও শুরু করুন।');
+    }
+    const durationMs = Math.max(5, Number(ad.durationSec) || REWARD_DEFAULT_SECONDS) * 1000;
+    if (now - toMs(ad.createdAt) < durationMs - 1500) {
+      throw new AppError(409, 'TOO_EARLY', 'ভিডিও এখনো শেষ হয়নি।');
+    }
+    const userRef = db.doc('users/' + ad.uid);
+    const ledgerRef = db.collection('ledger').doc();
+    const points = Math.max(1, Math.floor(Number(ad.points) || REWARD_DEFAULT_POINTS));
+    const limitSettings = await loadSettings(db);
+    const result = await db.runTransaction(async (tx) => {
+      const freshAdSnap = await tx.get(adRef);
+      const userSnap = await tx.get(userRef);
+      if (!freshAdSnap.exists) return { credited: false, reason: 'missing' };
+      const freshAd = freshAdSnap.data() || {};
+      if (freshAd.status === 'credited') return { credited: false, duplicate: true };
+      if (freshAd.status !== 'pending') return { credited: false, reason: freshAd.status };
+      if (!userSnap.exists) return { credited: false, reason: 'user_not_found' };
+      const user = userSnap.data() || {};
+      if (user.earningBlocked === true) return { credited: false, reason: 'earning_blocked' };
+      const today = dhakaDay(now);
+      const usedToday = cleanStr(user.rewardDay, 10) === today ? (Number(user.rewardCount) || 0) : 0;
+      if (usedToday >= limitSettings.rewardedDailyLimit) return { credited: false, reason: 'daily_limit' };
+      const currentPoints = Math.max(0, Math.floor(Number(user.points) || 0));
+      const newPoints = currentPoints + points;
+      tx.update(adRef, { status: 'credited', creditedAt: ts(now) });
+      tx.update(userRef, {
+        points: newPoints,
+        rewardDay: today,
+        rewardCount: usedToday + 1,
+        lastRewardedAt: ts(now),
+        updatedAt: ts(now)
+      });
+      tx.set(ledgerRef, {
+        uid: ad.uid,
+        deltaPoints: points,
+        source: 'rewarded_ad',
+        network: 'rewarded',
+        networkTxnId: sid,
+        createdAt: ts(now),
+        taka: points / POINTS_PER_TAKA
+      });
+      return { credited: true, points, newPoints };
+    });
+    if (result.credited && ad.lockerSessionId) {
+      try {
+        await unlockLockerSession(db, ad.lockerSessionId, 'rewarded_ad', now);
+      } catch (e) {
+        console.error('locker unlock after rewarded ad failed: ' + e.message);
+      }
+    }
+    if (!result.credited) {
+      return {
+        ok: true, duplicate: !!result.duplicate, credited: false,
+        status: result.duplicate ? 'credited' : 'rejected', reason: result.reason || 'not_credited'
+      };
+    }
+    return {
+      ok: true, duplicate: false, credited: true, status: 'credited',
+      points: result.points, taka: result.points / POINTS_PER_TAKA, userPoints: result.newPoints
+    };
+  }
+
+  router.get('/ads/rewarded.html', rateLimit({ scope: 'adpage', windowMs: 60000, max: 120 }), asyncRoute(async (req, res) => {
+    const { db } = requireFirebase();
+    const sid = cleanStr(req.query.sid, 64);
+    const token = cleanStr(req.query.token, 200);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return res.status(400).type('html').send('<p>Bad session</p>');
+    const snap = await db.doc('rewarded_ads/' + sid).get();
+    if (!snap.exists) return res.status(404).type('html').send('<p>Session not found</p>');
+    const ad = snap.data() || {};
+    if (!safeEqual(token, ad.token || '')) return res.status(403).type('html').send('<p>Bad token</p>');
+    const settings = await loadSettings(db);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(rewardedPageHtml(Object.assign({}, ad, { sid }), settings));
+  }));
+
+  /* ------------------------------- link locker ------------------------------ */
+
+  router.post(
+    '/api/locker/start',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadAccount(req, db);
+      const { uid, user } = bound;
+      await guardNetwork(req);
+      if (user.earningBlocked === true) {
+        throw new AppError(403, 'EARNING_BLOCKED', userOut(user, uid).earningBlockedMessage || MSG_BLOCKED_EARN);
+      }
+      const raw = cleanStr(req.body && req.body.link, 2000);
+      if (!raw) throw new AppError(400, 'LINK_REQUIRED', 'লিংক দিন।');
+      let parsed;
+      try {
+        parsed = new URL(raw);
+      } catch (e) {
+        throw new AppError(400, 'BAD_LINK', 'লিংকটি সঠিক নয়। পুরো https লিংক পেস্ট করুন।');
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new AppError(400, 'HTTPS_ONLY', 'নিরাপদ https লিংক দিন (http বা অন্য লিংক চলবে না)।');
+      }
+      const settings = await loadSettings(db);
+      const ref = db.collection('locker_sessions').doc();
+      const sid = ref.id;
+      const token = crypto.randomBytes(24).toString('hex');
+      const expiresAt = now + LOCKER_SESSION_MS;
+      await ref.set({
+        sid, uid, deviceId: cleanStr(user.deviceId, 128), token, link: parsed.toString(),
+        host: parsed.hostname, status: 'locked', redeemCode: null,
+        createdAt: ts(now), expiresAt: ts(expiresAt), unlockedAt: null
+      });
+      res.json({
+        ok: true,
+        sessionId: sid,
+        token,
+        link: parsed.toString(),
+        safe: true,
+        status: 'locked',
+        expiresAt: iso(expiresAt),
+        expiresInSec: Math.floor(LOCKER_SESSION_MS / 1000),
+        lockerAffId: settings.lockerAffId,
+        lockerScriptId: settings.lockerScriptId,
+        rewardPoints: settings.rewardedPoints,
+        rewardSeconds: settings.rewardedSeconds,
+        pageUrl: publicBase(req) + '/ads/locker.html?sid=' + encodeURIComponent(sid) + '&token=' + encodeURIComponent(token),
+        message: 'লিংক আনলক করতে নিচের যেকোনো একটি শেষ করুন: অফার (CPAGrip) অথবা ১৫ সেকেন্ডের ভিডিও।',
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  router.get(
+    '/api/locker/status',
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const sid = cleanStr(req.query.sid, 64);
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) throw new AppError(400, 'BAD_SESSION', 'সেশন সঠিক নয়।');
+      const snap = await db.doc('locker_sessions/' + sid).get();
+      if (!snap.exists) throw new AppError(404, 'NOT_FOUND', 'লিংক সেশন পাওয়া যায়নি।');
+      const locker = snap.data() || {};
+      const token = cleanStr(req.query.token, 200);
+      let authed = safeEqual(token, locker.token || '');
+      if (!authed) {
+        const header = req.get('Authorization') || '';
+        const match = /^Bearer\s+(.+)$/i.exec(header);
+        if (match) {
+          try {
+            const fb = requireFirebase();
+            const decoded = await fb.auth.verifyIdToken(match[1]);
+            authed = decoded.uid === locker.uid;
+          } catch (e) {
+            authed = false;
+          }
+        } else if (safeEqual(req.get('X-Console-Secret'), consoleSecret)) {
+          authed = true;
+        }
+      }
+      if (!authed) throw new AppError(403, 'FORBIDDEN', 'এই লিংক সেশন যাচাই করা যায়নি।');
+      const now = Date.now();
+      let status = cleanStr(locker.status, 20) || 'locked';
+      if (status === 'locked' && toMs(locker.expiresAt) <= now) status = 'expired';
+      const userSnap = await db.doc('users/' + locker.uid).get();
+      const user = userSnap.exists ? userSnap.data() || {} : {};
+      res.json({
+        ok: true,
+        sessionId: sid,
+        status,
+        link: status === 'unlocked' ? cleanStr(locker.link, 2000) : cleanStr(locker.link, 2000),
+        host: cleanStr(locker.host, 200),
+        redeemCode: cleanStr(locker.redeemCode, 30) || null,
+        unlockedAt: iso(toMs(locker.unlockedAt)),
+        userPoints: Math.max(0, Number(user.points) || 0),
+        serverNow: iso(now)
+      });
+    })
+  );
+
+  router.get('/ads/locker.html', rateLimit({ scope: 'adpage', windowMs: 60000, max: 120 }), asyncRoute(async (req, res) => {
+    const { db } = requireFirebase();
+    const sid = cleanStr(req.query.sid, 64);
+    const token = cleanStr(req.query.token, 200);
+    if (!/^[A-Za-z0-9_-]{8,64}$/.test(sid)) return res.status(400).type('html').send('<p>Bad session</p>');
+    const snap = await db.doc('locker_sessions/' + sid).get();
+    if (!snap.exists) return res.status(404).type('html').send('<p>Session not found</p>');
+    const locker = snap.data() || {};
+    if (!safeEqual(token, locker.token || '')) return res.status(403).type('html').send('<p>Bad token</p>');
+    const settings = await loadSettings(db);
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(lockerPageHtml(Object.assign({}, locker, { sid }), settings));
+  }));
+
+  /* ------------------------------ redeem codes ------------------------------ */
+
+  router.get(
+    '/api/redeem/info',
+    rateLimit({ scope: 'redeem-info', windowMs: 60000, max: 60 }),
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const code = cleanRedeemCode(req.query.code);
+      if (!code) throw new AppError(400, 'BAD_CODE', 'কোডটি সঠিক নয়।');
+      const snap = await db.doc('redeem_codes/' + code).get();
+      if (!snap.exists) return res.json({ ok: true, valid: false, code, status: 'not_found' });
+      const d = snap.data() || {};
+      const now = Date.now();
+      const expired = toMs(d.expiresAt) > 0 && toMs(d.expiresAt) <= now;
+      const status = d.status === 'active' && !expired ? 'active' : expired ? 'expired' : cleanStr(d.status, 20) || 'used';
+      res.json({
+        ok: true,
+        valid: status === 'active',
+        code,
+        points: Math.max(0, Math.floor(Number(d.points) || 0)),
+        taka: Math.floor(Math.max(0, Math.floor(Number(d.points) || 0)) / POINTS_PER_TAKA),
+        status,
+        expiresAt: iso(toMs(d.expiresAt)),
+        shareUrl: shortLinkFor(code)
+      });
+    })
+  );
+
+  router.get(
+    '/api/redeem/my',
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const bound = await loadAccount(req, db);
+      const snap = await db.collection('redeem_codes').where('uid', '==', bound.uid).limit(100).get();
+      const now = Date.now();
+      const codes = snap.docs
+        .map((d) => redeemCodeOut(Object.assign({}, d.data() || {}, { code: d.id })))
+        .map((c) => {
+          const expired = c.status === 'active' && c.expiresAt && Date.parse(c.expiresAt) <= now;
+          return Object.assign({}, c, { status: expired ? 'expired' : c.status, valid: c.status === 'active' && !expired });
+        })
+        .sort((a, b) => (Date.parse(b.createdAt || 0) || 0) - (Date.parse(a.createdAt || 0) || 0));
+      res.json({ ok: true, codes, serverNow: iso(now) });
+    })
+  );
+
+  router.post(
+    '/api/redeem/claim',
+    rateLimit({ scope: 'redeem-claim', windowMs: 10 * 60 * 1000, max: 30 }),
+    requireUser,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const bound = await loadAccount(req, db);
+      const { uid, ref, user } = bound;
+      await guardNetwork(req);
+      const code = cleanRedeemCode(req.body && req.body.code);
+      if (!code) throw new AppError(400, 'BAD_CODE', 'রিডিম কোডটি সঠিক নয়। (যেমন K24-ABCD-EFGH)');
+      const codeRef = db.doc('redeem_codes/' + code);
+      const result = await db.runTransaction(async (tx) => {
+        const codeSnap = await tx.get(codeRef);
+        const userSnap = await tx.get(ref);
+        if (!codeSnap.exists) return { error: ['NOT_FOUND', 404, 'কোডটি পাওয়া যায়নি।'] };
+        if (!userSnap.exists) return { error: ['NOT_BOUND', 409, 'এই ফোনটি এখনো যুক্ত হয়নি। আবার সাইন ইন করুন।'] };
+        const c = codeSnap.data() || {};
+        const fresh = userSnap.data() || {};
+        if (c.status !== 'active' || c.redeemedAt) return { error: ['CODE_USED', 409, 'এই কোডটি আগেই ব্যবহার করা হয়েছে। প্রতিটি কোড একবারই ব্যবহার করা যায়।'] };
+        if (toMs(c.expiresAt) > 0 && toMs(c.expiresAt) <= now) return { error: ['CODE_EXPIRED', 410, 'কোডটির মেয়াদ শেষ হয়েছে।'] };
+        if (c.deviceId && fresh.deviceId && c.deviceId !== fresh.deviceId) {
+          return { error: ['CODE_OTHER_DEVICE', 403, 'এই কোডটি অন্য ডিভাইসের জন্য তৈরি। এই কোড অন্য ডিভাইসে ব্যবহার করা যাবে না।'] };
+        }
+        if (c.deviceCode && fresh.deviceCode && c.deviceCode !== fresh.deviceCode) {
+          return { error: ['CODE_OTHER_DEVICE', 403, 'এই কোডটি অন্য ডিভাইসের জন্য তৈরি। এই কোড অন্য ডিভাইসে ব্যবহার করা যাবে না।'] };
+        }
+        const points = Math.max(1, Math.floor(Number(c.points) || REDEEM_DEFAULT_POINTS));
+        const oldPoints = Math.max(0, Math.floor(Number(fresh.points) || 0));
+        const newPoints = oldPoints + points;
+        tx.update(ref, { points: newPoints, updatedAt: ts(now) });
+        tx.update(codeRef, { status: 'redeemed', redeemedAt: ts(now), redeemedBy: uid, redeemedDeviceId: cleanStr(fresh.deviceId, 128) });
+        tx.set(db.collection('ledger').doc(), {
+          uid, deltaPoints: points, source: 'redeem_code', network: 'redeem', networkTxnId: code,
+          createdAt: ts(now), taka: points / POINTS_PER_TAKA
+        });
+        return { points, newPoints, taka: Math.floor(points / POINTS_PER_TAKA) };
+      });
+      if (result.error) throw new AppError(result.error[1], result.error[0], result.error[2]);
+      res.json({
+        ok: true,
+        code,
+        points: result.points,
+        taka: result.taka,
+        userPoints: result.newPoints,
+        message: 'কোড ব্যবহার হয়েছে! +' + result.points + ' পয়েন্ট যোগ হয়েছে।',
+        serverNow: iso(now)
+      });
+    })
+  );
+
   /* ----------------------------- /postback/:network ------------------------- */
 
   async function handlePostback(req, res) {
@@ -1443,20 +2128,43 @@ module.exports = function mountAds(app, options) {
     if (!rawUid || /[{}]/.test(rawUid)) {
       return res.status(400).json({ ok: false, error: 'user is missing (check the {aff_sub4} macro)', code: 'BAD_USER' });
     }
+
+    // Link locker completion: a postback whose txn/subid/aff_sub5 is a locker
+    // session unlocks that link and creates the redeem code. The link locker
+    // can unlock with an offer even when the postback payout is zero.
+    let lockerUnlocked = false;
+    const lockerCandidate = cleanStr(source.sid || source.subid || source.aff_sub5 || rawTxn || '', 200);
+    if (lockerCandidate && /^[A-Za-z0-9_-]{8,64}$/.test(lockerCandidate)) {
+      try {
+        const lockSnap = await db.doc('locker_sessions/' + lockerCandidate).get();
+        const lockData = lockSnap.exists ? lockSnap.data() || {} : null;
+        if (lockData && lockData.uid === rawUid && lockData.status === 'locked') {
+          await unlockLockerSession(db, lockerCandidate, 'postback', now);
+          lockerUnlocked = true;
+        }
+      } catch (e) {
+        console.error('locker unlock failed: ' + e.message);
+      }
+    }
+
     if (!rawTxn || /[{}]/.test(rawTxn)) {
+      if (lockerUnlocked) return res.json({ ok: true, duplicate: false, credited: false, lockerUnlocked: true, status: 'locker_unlocked' });
       return res.status(400).json({ ok: false, error: 'txn is missing (check the {aff_sub5} macro)', code: 'BAD_TXN' });
     }
     if (currency !== 'USD') {
+      if (lockerUnlocked) return res.json({ ok: true, duplicate: false, credited: false, lockerUnlocked: true, status: 'locker_unlocked' });
       return res.status(400).json({ ok: false, error: 'only USD payout is supported', code: 'BAD_CURRENCY' });
     }
     const payoutUsd = Number(rawPayout);
     if (!Number.isFinite(payoutUsd) || payoutUsd <= 0 || payoutUsd > 1000) {
+      if (lockerUnlocked) return res.json({ ok: true, duplicate: false, credited: false, lockerUnlocked: true, status: 'locker_unlocked' });
       return res.status(400).json({ ok: false, error: 'payout is missing or not valid', code: 'BAD_PAYOUT' });
     }
 
     const rate = Number(process.env.USD_BDT_RATE) > 0 ? Number(process.env.USD_BDT_RATE) : 120;
     const shares = usdToShares(payoutUsd, rate);
     if (shares.userPoints <= 0) {
+      if (lockerUnlocked) return res.json({ ok: true, duplicate: false, credited: false, lockerUnlocked: true, status: 'locker_unlocked' });
       return res.status(400).json({ ok: false, error: 'payout is too small to credit', code: 'BAD_PAYOUT' });
     }
 
@@ -1486,6 +2194,16 @@ module.exports = function mountAds(app, options) {
       const user = userSnap.data() || {};
       const session = effectiveSession(user, now, false);
 
+      // Late postback rule: an offer clicked during an earning session is still
+      // paid when its postback arrives after the session limit or a legacy
+      // "break" state. Only clicks outside an earning session are rejected.
+      const lastOfferAt = toMs(user.lastOfferAt);
+      const lastOfferUsedMs = Number(user.lastOfferUsedMs) || 0;
+      const clickedInEarningSession = lastOfferAt > 0 &&
+        (now - lastOfferAt) <= DAILY_EARN_MS &&
+        lastOfferUsedMs < DAILY_EARN_MS;
+      const pausedLikeBreak = session.state === 'break' || session.state === 'limit';
+
       const reject = (reason, extra) => {
         tx.set(postbackRef, Object.assign({
           network, networkTxnId: rawTxn, uid: rawUid, offerId: rawOffer, payoutUsd, ip: userIp,
@@ -1496,7 +2214,9 @@ module.exports = function mountAds(app, options) {
 
       if (!user.deviceId) return reject('not_bound');
       if (user.earningBlocked === true) return reject('earning_blocked');
-      if (session.state === 'limit') return reject('daily_limit', { resetsAt: ts(session.resetsAt) });
+      if (session.state !== 'earning' && !(pausedLikeBreak && clickedInEarningSession)) {
+        return reject('daily_limit', { resetsAt: ts(session.resetsAt) });
+      }
 
       const currentPoints = Math.max(0, Math.floor(Number(user.points) || 0));
       const newPoints = currentPoints + shares.userPoints;
@@ -1541,11 +2261,23 @@ module.exports = function mountAds(app, options) {
     });
 
     if (result.duplicate) {
-      return res.json({ ok: true, duplicate: true, credited: false, status: result.status });
+      return res.json({ ok: true, duplicate: true, credited: false, status: result.status, lockerUnlocked });
     }
     if (!result.credited) {
       // 200 so the network does not retry a conversion we recorded as rejected.
-      return res.json({ ok: true, duplicate: false, credited: false, status: 'rejected', reason: result.reason });
+      return res.json({ ok: true, duplicate: false, credited: false, status: 'rejected', reason: result.reason, lockerUnlocked });
+    }
+    // Every credited offer also creates a device-bound single-use redeem code.
+    // The code is shown in the app automatically (Smoll Earning tab/dialog).
+    let redeemCode = null;
+    try {
+      const settings = await loadSettings(db);
+      const freshUserSnap = await db.doc('users/' + rawUid).get();
+      if (freshUserSnap.exists) {
+        redeemCode = await issueRedeemCode(db, freshUserSnap.data() || {}, rawUid, 'offer', rawTxn, settings);
+      }
+    } catch (e) {
+      console.error('redeem code issue after postback failed: ' + e.message);
     }
     res.json({
       ok: true,
@@ -1554,7 +2286,9 @@ module.exports = function mountAds(app, options) {
       status: 'credited',
       points: result.points,
       ownerPoints: result.ownerPoints,
-      taka: result.points / POINTS_PER_TAKA
+      taka: result.points / POINTS_PER_TAKA,
+      lockerUnlocked,
+      redeemCode: redeemCode ? redeemCode.code : null
     });
   }
 
@@ -1670,11 +2404,134 @@ module.exports = function mountAds(app, options) {
         });
       }
 
+      const intSetting = (key, min, max, label) => {
+        if (body[key] === undefined) return;
+        const n = Number(body[key]);
+        if (!Number.isFinite(n) || n < min || n > max) {
+          throw new AppError(400, 'BAD_' + key.toUpperCase(), label + ' must be between ' + min + ' and ' + max + '.');
+        }
+        patch[key] = Math.floor(n);
+      };
+      intSetting('rewardedPoints', 1, 1000, 'Rewarded points');
+      intSetting('rewardedSeconds', 5, 120, 'Rewarded seconds');
+      intSetting('rewardedDailyLimit', 1, 100, 'Rewarded daily limit');
+      intSetting('redeemPoints', 1, 100000, 'Default redeem points');
+      intSetting('redeemExpiryDays', 1, 365, 'Redeem expiry days');
+      if (body.rewardAdHtml !== undefined) patch.rewardAdHtml = cleanStr(body.rewardAdHtml, 5000);
+      if (body.lockerScriptId !== undefined) {
+        const v = cleanStr(body.lockerScriptId, 30);
+        if (v && !/^[A-Za-z0-9_-]{1,30}$/.test(v)) throw new AppError(400, 'BAD_LOCKER_ID', 'Locker id is not valid.');
+        patch.lockerScriptId = v;
+      }
+      if (body.lockerAffId !== undefined) {
+        const v = cleanStr(body.lockerAffId, 30);
+        if (v && !/^[A-Za-z0-9_-]{1,30}$/.test(v)) throw new AppError(400, 'BAD_AFF_ID', 'Aff id is not valid.');
+        patch.lockerAffId = v;
+      }
+
       if (Object.keys(patch).length > 1) {
         await db.doc('settings/ads_app').set(patch, { merge: true });
       }
       const settings = await loadSettings(db);
       res.json(Object.assign({ ok: true, note: 'Environment variables in Railway win over values saved here.' }, adminState(req, settings)));
+    })
+  );
+
+  /* ---------------------------- admin: redeem codes ------------------------- */
+
+  router.get(
+    '/admin/ads/redeem-codes',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const settings = await loadSettings(db);
+      const statusFilter = cleanStr(req.query.status, 20);
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 200, 1), 500);
+      const snap = await db.collection('redeem_codes').limit(limit).get();
+      const q = cleanStr(req.query.q, 80).toLowerCase();
+      const codes = snap.docs
+        .map((d) => {
+          const c = redeemCodeOut(Object.assign({}, d.data() || {}, { code: d.id }));
+          const expired = c.status === 'active' && c.expiresAt && Date.parse(c.expiresAt) <= now;
+          return Object.assign({}, c, { status: expired ? 'expired' : c.status, valid: c.status === 'active' && !expired });
+        })
+        .filter((c) => {
+          if (statusFilter && c.status !== statusFilter) return false;
+          if (!q) return true;
+          return c.code.toLowerCase().includes(q) || c.email.toLowerCase().includes(q) ||
+            c.uid.toLowerCase() === q || c.deviceCode.toLowerCase() === q.toUpperCase();
+        })
+        .sort((a, b) => (Date.parse(b.createdAt || 0) || 0) - (Date.parse(a.createdAt || 0) || 0));
+      res.json({
+        ok: true,
+        codes,
+        count: codes.length,
+        defaults: { redeemPoints: settings.redeemPoints, redeemExpiryDays: settings.redeemExpiryDays },
+        note: 'Codes are created by the server after a completed offer or unlocked link. Admin can only view them and change points or expiry.'
+      });
+    })
+  );
+
+  router.post(
+    '/admin/ads/redeem-codes/settings',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const body = req.body || {};
+      const patch = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+      if (body.points !== undefined || body.redeemPoints !== undefined) {
+        const n = Number(body.points !== undefined ? body.points : body.redeemPoints);
+        if (!Number.isFinite(n) || n < 1 || n > 100000) throw new AppError(400, 'BAD_POINTS', 'Points must be between 1 and 100000.');
+        patch.redeemPoints = Math.floor(n);
+      }
+      if (body.expiryDays !== undefined || body.redeemExpiryDays !== undefined) {
+        const n = Number(body.expiryDays !== undefined ? body.expiryDays : body.redeemExpiryDays);
+        if (!Number.isFinite(n) || n < 1 || n > 365) throw new AppError(400, 'BAD_EXPIRY', 'Expiry days must be between 1 and 365.');
+        patch.redeemExpiryDays = Math.floor(n);
+      }
+      if (Object.keys(patch).length > 1) await db.doc('settings/ads_app').set(patch, { merge: true });
+      const settings = await loadSettings(db);
+      res.json({ ok: true, redeemPoints: settings.redeemPoints, redeemExpiryDays: settings.redeemExpiryDays });
+    })
+  );
+
+  router.post(
+    '/admin/ads/redeem-codes/:code',
+    requireAdmin,
+    asyncRoute(async (req, res) => {
+      const { db } = requireFirebase();
+      const now = Date.now();
+      const code = cleanRedeemCode(req.params.code);
+      if (!code) throw new AppError(400, 'BAD_CODE', 'Redeem code is not valid.');
+      const ref = db.doc('redeem_codes/' + code);
+      const snap = await ref.get();
+      if (!snap.exists) throw new AppError(404, 'CODE_NOT_FOUND', 'Redeem code not found: ' + code);
+      const current = snap.data() || {};
+      const patch = { updatedAt: ts(now) };
+      const body = req.body || {};
+      if (body.points !== undefined) {
+        if (current.status !== 'active') throw new AppError(409, 'CODE_NOT_ACTIVE', 'Only an active code can change points.');
+        const n = Number(body.points);
+        if (!Number.isFinite(n) || n < 1 || n > 100000) throw new AppError(400, 'BAD_POINTS', 'Points must be between 1 and 100000.');
+        patch.points = Math.floor(n);
+      }
+      if (body.expiresAt !== undefined) {
+        const t = Date.parse(String(body.expiresAt));
+        if (!Number.isFinite(t) || t <= now) throw new AppError(400, 'BAD_EXPIRY', 'expiresAt must be a future ISO date.');
+        patch.expiresAt = ts(t);
+      } else if (body.expiryDays !== undefined) {
+        const n = Number(body.expiryDays);
+        if (!Number.isFinite(n) || n < 1 || n > 365) throw new AppError(400, 'BAD_EXPIRY', 'Expiry days must be between 1 and 365.');
+        patch.expiresAt = ts(now + Math.floor(n) * DAY_MS);
+      } else if (body.extendHours !== undefined) {
+        const n = Number(body.extendHours);
+        if (!Number.isFinite(n) || n < 1 || n > 24 * 365) throw new AppError(400, 'BAD_EXPIRY', 'extendHours must be between 1 and 8760.');
+        patch.expiresAt = ts(now + Math.floor(n) * 60 * 60 * 1000);
+      }
+      await ref.update(patch);
+      const updated = await ref.get();
+      res.json({ ok: true, code: redeemCodeOut(Object.assign({}, updated.data() || {}, { code })) });
     })
   );
 
