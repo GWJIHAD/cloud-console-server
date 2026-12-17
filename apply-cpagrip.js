@@ -1,0 +1,16 @@
+// One-time boot patch: adds the CPAGrip live offer feed adapter to ads.js.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const file = path.join(__dirname, 'ads.js');
+let s = fs.readFileSync(file, 'utf8');
+if (s.includes('fetchCpAgripOffers')) { process.exit(0); }
+const fetchBlock = "// CPAGrip JSON offer feed adapter. The feed needs our publisher user id and\n// public key, plus the user's IP, user agent and tracking id (the Firebase uid).\nconst CPAGRIP_USER_ID = '2569540';\nconst CPAGRIP_FEED_URL = 'https://www.cpagrip.com/common/offer_feed_json.php';\n\nasync function fetchCpAgripOffers(req, apiKey, ip, uid) {\n  const params = new URLSearchParams();\n  params.set('user_id', CPAGRIP_USER_ID);\n  params.set('pubkey', apiKey);\n  params.set('ip', ip || '127.0.0.1');\n  params.set('ua', cleanStr(req.get('User-Agent'), 300) || 'k24-app');\n  params.set('tracking_id', uid || '');\n  params.set('limit', '25');\n\n  const controller = new AbortController();\n  const timer = setTimeout(() => controller.abort(), 8000);\n  try {\n    const res = await fetch(CPAGRIP_FEED_URL + '?' + params.toString(), {\n      headers: { Accept: 'application/json' },\n      signal: controller.signal\n    });\n    if (!res.ok) throw new Error('CPAGrip answered HTTP ' + res.status);\n    const data = await res.json();\n    const offers = Array.isArray(data && data.offers) ? data.offers : [];\n    return {\n      offers: offers.map((o) => {\n        const raw = String((o && o.offerlink) || '').trim();\n        const url = raw.startsWith('http://') ? 'https://' + raw.slice(7) : raw;\n        return {\n          offer_id: String(o.offer_id || ''),\n          title: String(o.title || 'Offer').slice(0, 120),\n          description: String(o.description || '').slice(0, 300),\n          image: String(o.offerphoto || ''),\n          url,\n          payout: o.payout\n        };\n      })\n    };\n  } finally {\n    clearTimeout(timer);\n  }\n}\n\n";
+const branch = "\n  const cpagrip = enabled.find((n) => n.id === 'cpagrip');\n  if (cpagrip && cpagrip.apiKey) {\n    const cgKey = 'cg_' + sha256(cleanStr(ip, 80) + '|' + cleanStr(req.get('User-Agent'), 300) + '|' + cleanStr(req.auth && req.auth.uid, 100)).slice(0, 32);\n    const cgCached = offersCache.get(cgKey);\n    if (cgCached && cgCached.expiresAt > Date.now()) {\n      return { network: 'cpagrip', raw: cgCached.raw, source: 'cpagrip-cache' };\n    }\n    try {\n      const raw = await fetchCpAgripOffers(req, cpagrip.apiKey, ip, cleanStr(req.auth && req.auth.uid, 100));\n      if (offersCache.size > 500) offersCache.clear();\n      offersCache.set(cgKey, { expiresAt: Date.now() + OFFERS_CACHE_MS, raw });\n      return { network: 'cpagrip', raw, source: 'cpagrip' };\n    } catch (e) {\n      console.error('CPAGrip offer fetch failed: ' + e.message);\n    }\n  }\n";
+const anchor1 = "// OGAds has a live Offer API adapter.";
+const anchor2 = "  const first = ogads || enabled[0];\n";
+if (!s.includes(anchor1) || !s.includes(anchor2)) { console.error('cpagrip patch anchors missing'); process.exit(0); }
+s = s.replace(anchor1, fetchBlock + anchor1);
+s = s.replace(anchor2, anchor2 + branch);
+fs.writeFileSync(file, s);
+console.log('cpagrip patch applied');
