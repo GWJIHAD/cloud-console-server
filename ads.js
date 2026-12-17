@@ -806,6 +806,49 @@ async function fetchOgadsOffers(req, apiKey, ip) {
   }
 }
 
+// CPAGrip JSON offer feed adapter. The feed needs our publisher user id and
+// public key, plus the user's IP, user agent and tracking id (the Firebase uid).
+const CPAGRIP_USER_ID = '2569540';
+const CPAGRIP_FEED_URL = 'https://www.cpagrip.com/common/offer_feed_json.php';
+
+async function fetchCpAgripOffers(req, apiKey, ip, uid) {
+  const params = new URLSearchParams();
+  params.set('user_id', CPAGRIP_USER_ID);
+  params.set('pubkey', apiKey);
+  params.set('ip', ip || '127.0.0.1');
+  params.set('ua', cleanStr(req.get('User-Agent'), 300) || 'k24-app');
+  params.set('tracking_id', uid || '');
+  params.set('limit', '25');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(CPAGRIP_FEED_URL + '?' + params.toString(), {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
+    });
+    if (!res.ok) throw new Error('CPAGrip answered HTTP ' + res.status);
+    const data = await res.json();
+    const offers = Array.isArray(data && data.offers) ? data.offers : [];
+    return {
+      offers: offers.map((o) => {
+        const raw = String((o && o.offerlink) || '').trim();
+        const url = raw.startsWith('http://') ? 'https://' + raw.slice(7) : raw;
+        return {
+          offer_id: String(o.offer_id || ''),
+          title: String(o.title || 'Offer').slice(0, 120),
+          description: String(o.description || '').slice(0, 300),
+          image: String(o.offerphoto || ''),
+          url,
+          payout: o.payout
+        };
+      })
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // OGAds has a live Offer API adapter. Other networks in the list receive
 // postbacks and have their own postback URL. OFFERS_JSON supplies fallback
 // offers for the first enabled network when no live adapter is configured.
@@ -815,6 +858,23 @@ async function getRawOffers(req, settings, ip) {
   const fallback = parseJsonArrayEnv('OFFERS_JSON') || [];
   const ogads = enabled.find((n) => n.id === 'ogads');
   const first = ogads || enabled[0];
+
+  const cpagrip = enabled.find((n) => n.id === 'cpagrip');
+  if (cpagrip && cpagrip.apiKey) {
+    const cgKey = 'cg_' + sha256(cleanStr(ip, 80) + '|' + cleanStr(req.get('User-Agent'), 300) + '|' + cleanStr(req.auth && req.auth.uid, 100)).slice(0, 32);
+    const cgCached = offersCache.get(cgKey);
+    if (cgCached && cgCached.expiresAt > Date.now()) {
+      return { network: 'cpagrip', raw: cgCached.raw, source: 'cpagrip-cache' };
+    }
+    try {
+      const raw = await fetchCpAgripOffers(req, cpagrip.apiKey, ip, cleanStr(req.auth && req.auth.uid, 100));
+      if (offersCache.size > 500) offersCache.clear();
+      offersCache.set(cgKey, { expiresAt: Date.now() + OFFERS_CACHE_MS, raw });
+      return { network: 'cpagrip', raw, source: 'cpagrip' };
+    } catch (e) {
+      console.error('CPAGrip offer fetch failed: ' + e.message);
+    }
+  }
 
   if (ogads && ogads.apiKey) {
     const cacheKey = sha256(cleanStr(ip, 80) + '|' + cleanStr(req.get('User-Agent'), 300)).slice(0, 32);
